@@ -31,12 +31,16 @@ jobs:
       fail-fast: false
       matrix:
         branch: [main, rc, dd]
-    # На push собираем только затронутую ветку; на ручной запуск — выбранную.
-    if: >-
-      github.event_name == 'push' && matrix.branch == github.ref_name ||
-      github.event_name == 'workflow_dispatch' && matrix.branch == inputs.ref
 
     steps:
+      # На push собираем только затронутую ветку; на ручной запуск — выбранную.
+      # (matrix недоступен в job-уровневом if, поэтому условие на каждом шаге)
+      - name: Skip other branches
+        if: >-
+          github.event_name == 'push' && matrix.branch != github.ref_name ||
+          github.event_name == 'workflow_dispatch' && matrix.branch != inputs.ref
+        run: exit 1
+
       - name: Checkout
         uses: actions/checkout@v5
         with:
