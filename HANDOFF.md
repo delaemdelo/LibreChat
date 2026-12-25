@@ -210,3 +210,43 @@ git push origin main
 Образы GHCR: `ghcr.io/delaemdelo/librechat:{main,rc,dd}` — переключение
 инстанса `ai.delaemdelo` одной строкой `image:` в docker-compose.override.yml.
 Ветка `release` упразднена (вливалась в `dd`).
+
+## Локальная сборка образов (вариант В) — с 2026-12-25
+
+### Реестр
+- Docker registry встроен в Gitea: `gitea.delaemdelo.com/dd/<имя>` (org `dd`).
+- Docker login: `docker login gitea.delaemdelo.com -u ai` — токен из `/root/.secrets.env` (`GITEA_ACCESS_TOKEN`, юзер `ai`, права `read:package`+`write:package`).
+- Retention: правило в org dd → Settings → Packages (Container): keep 1 + keep `^(main|rc|dd)$`, remove `^sha256:|-([0-9a-f]{7,40})$`. Форс-прогон: admin → Monitoring → Cron Tasks → cleanup_rules → Run now.
+
+### Сборка LibreChat на agentbox (Docker 29.x из репо docker.com)
+```bash
+cd /root/repos/LibreChat
+# патч Dockerfile: npm prune -> npm ci --omit=dev (npm prune зависает на workspaces!)
+sed 's/npm prune --omit=dev --no-audit --no-fund/npm ci --omit=dev --no-audit --no-fund/' Dockerfile > /tmp/Dockerfile.dd
+
+docker build \
+  --build-arg NODE_MAX_OLD_SPACE_SIZE=2048 \
+  --build-arg BUILD_COMMIT=$(git rev-parse HEAD) \
+  --build-arg BUILD_BRANCH=dd/<ветка> \
+  --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+  -t gitea.delaemdelo.com/dd/librechat:<версия>.dd \
+  -f /tmp/Dockerfile.dd .
+
+docker push gitea.delaemdelo.com/dd/librechat:<версия>.dd
+```
+- Тег = `<версия из package.json>.dd` (0.8.9.dd, 0.9.0-rc1.dd, ...). Скользящие теги веток — пока не используем.
+- BUILD_COMMIT/BUILD_BRANCH/BUILD_DATE обязательны: видны в UI About и доказывают, что сборка наша (хэш есть только в форке).
+- Сборка ~15–20 мин чистая, ~2–3 мин с кэшем; фронтенд ест ~2 ГБ heap (лимит задан build-arg'ом).
+
+### Переключение ai.delaemdelo (вручную)
+```bash
+docker login gitea.delaemdelo.com -u ai          # токен ai
+# в docker-compose.override.yml: image: gitea.delaemdelo.com/dd/librechat:<версия>.dd
+docker compose pull && docker compose up -d
+docker compose logs -f api
+```
+- Проверка подлинности: Settings → About → Commit = `git rev-parse HEAD` нашего клона.
+- Перед обновлением на мажор: mongodump + сверить .env с .env.example + UPGRADING.md.
+
+### Проверено 2026-12-25
+- main (v0.8.9) → `0.8.9.dd` → задеплоено на ai.delaemdelo, все MCP (192 инструмента) работают.
