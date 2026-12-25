@@ -3,17 +3,16 @@ name: DD Docker Images (GHCR)
 # Собирает Dockerfile форка и публикует в GHCR:
 #   ghcr.io/delaemdelo/librechat:<ветка>      — скользящий тег ветки
 #   ghcr.io/delaemdelo/librechat:<ветка>-<ша> — зафиксированный коммит
-# Ветки: release (наша линия с патчами), main (зеркало апстрима).
-# Только linux/amd64: наш хост amd64, arm64 удлиняет сборку в разы (см.
-# комментарий в docker-publish.yml апстрима). Docker Hub не используется.
+# Ветки: main (зеркало апстрима), rc (зеркало upstream/dev), dd (наша разработка).
+# Только linux/amd64: наш хост amd64, arm64 удлиняет сборку в разы.
 
 on:
   push:
-    branches: [main, release]
+    branches: [main, rc, dd]
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Branch to build (default: release)'
+        description: 'Branch to build (default: dd)'
         required: false
         default: 'dd'
 
@@ -32,9 +31,10 @@ jobs:
       fail-fast: false
       matrix:
         branch: [main, rc, dd]
-        exclude:
-          - ${{ github.event_name == 'push' && matrix.branch != github.ref_name && true || false }}
-          - ${{ github.event_name == 'workflow_dispatch' && matrix.branch != inputs.ref && true || false }}
+    # На push собираем только затронутую ветку; на ручной запуск — выбранную.
+    if: >-
+      github.event_name == 'push' && matrix.branch == github.ref_name ||
+      github.event_name == 'workflow_dispatch' && matrix.branch == inputs.ref
 
     steps:
       - name: Checkout
