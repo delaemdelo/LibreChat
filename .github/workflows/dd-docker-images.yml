@@ -53,7 +53,10 @@ jobs:
           IMAGE: ${{ env.IMAGE }}
         run: |
           sha=$(git rev-parse --short HEAD)
-          echo "tags=${IMAGE}:${{ matrix.branch }} ${IMAGE}:${{ matrix.branch }}-${sha}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags=${IMAGE}:${{ matrix.branch }}"
+            echo "tags=${IMAGE}:${{ matrix.branch }}-${sha}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
