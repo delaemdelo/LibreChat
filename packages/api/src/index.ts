@@ -129,6 +129,7 @@ export * from './projects';
 export * from './marketplace';
 /* Conversations */
 export * from './conversations';
+export * from './presets';
 export * from './titles';
 /* Messages */
 export * from './messages';
@@ -222,6 +223,7 @@ export * from './channels/discord/personal';
 export * from './channels/discord/keys';
 export * from './channels/workspaces';
 export * from './channels/workspaceHttp';
+export * from './channels/sharing';
 export * from './channels/workspaceRuntime';
 export * from './channels/workspaceBindings';
 export * from './channels/workspaceAdmin';
