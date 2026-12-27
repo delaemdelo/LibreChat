@@ -97,7 +97,7 @@ const mockGetUserMemories = jest.fn();
 const mockGetRoleByName = jest.fn();
 const mockCheckAccess = jest.fn();
 const mockCheckPermission = jest.fn();
-const mockDecryptMetadata = jest.fn();
+const mockOpenActionMetadata = jest.fn();
 const mockStampConvoLastResponse = jest.fn().mockResolvedValue(undefined);
 const mockStampForcedRetention = jest.fn().mockResolvedValue(undefined);
 const mockAddConvoToolApprovalAllows = jest.fn();
@@ -136,6 +136,7 @@ jest.mock('@librechat/data-schemas', () => ({
 
 jest.mock('@librechat/api', () => ({
   ...jest.requireActual('@librechat/api'),
+  openActionMetadata: (...args) => mockOpenActionMetadata(...args),
   GenerationJobManager: mockGenerationJobManager,
   GENERATION_RECOVERY_FAILED_ERROR: 'generation_recovery_failed',
   captureAgentCheckpointGeneration: (...args) => mockCaptureAgentCheckpointGeneration(...args),
@@ -195,10 +196,6 @@ jest.mock('~/models', () => ({
 
 jest.mock('~/server/services/Endpoints/agents/eventChildLease', () => ({
   acquireEventChildGenerationLease: (...args) => mockAcquireEventChildGenerationLease(...args),
-}));
-
-jest.mock('~/server/services/ActionService', () => ({
-  decryptMetadata: (...args) => mockDecryptMetadata(...args),
 }));
 
 jest.mock('~/server/services/PermissionService', () => ({
@@ -377,7 +374,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
     mockGetRoleByName.mockResolvedValue(null);
     mockCheckAccess.mockResolvedValue(true);
     mockCheckPermission.mockResolvedValue(true);
-    mockDecryptMetadata.mockImplementation(async (metadata) => metadata);
+    mockOpenActionMetadata.mockImplementation(async ({ metadata }) => metadata);
     mockCheckpointGetTuple.mockResolvedValue({
       checkpoint: { channel_values: { messages: [] } },
     });
@@ -2596,7 +2593,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
 
       expect(res.status).toBe(400);
       expect(mockGetActions).toHaveBeenCalledWith({ agentId: [AGENT_ID] }, false);
-      expect(mockDecryptMetadata).not.toHaveBeenCalled();
+      expect(mockOpenActionMetadata).not.toHaveBeenCalled();
       expect(mockGenerationJobManager.approvals.resolve).not.toHaveBeenCalled();
       expect(mockInitializeClient).not.toHaveBeenCalled();
     });
@@ -3082,7 +3079,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       expect(mockGenerationJobManager.getResumeState).toHaveBeenCalledWith(
         CONVO_ID,
         job.createdAt,
-        { validateEarlyBufferRecovery: true },
+        { validateEarlyBufferRecovery: true, keepSlots: true },
       );
     });
 
@@ -3216,7 +3213,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       );
       expect(
         mockGenerationJobManager.beginProviderExecution.mock.invocationCallOrder[0],
-      ).toBeGreaterThan(mockInitializeClient.mock.invocationCallOrder[0]);
+      ).toBeLessThan(mockInitializeClient.mock.invocationCallOrder[0]);
     });
   });
 
@@ -4092,7 +4089,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       expect(resumedClient.resumeCompletion).toHaveBeenCalledTimes(1);
     });
 
-    it('fails before provider execution when the approved stateful code target changed', async () => {
+    it('never resumes the model when the approved stateful code target changed', async () => {
       const pausedAgent = statefulCodeAgent('worker-a');
       const codeExecutionBinding = captureCodeExecutionApprovalBinding([pausedAgent]);
       mockGenerationJobManager.getJob.mockResolvedValue(
@@ -4109,8 +4106,8 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       await settled;
       await flush();
 
-      expect(mockGenerationJobManager.beginProviderExecution).not.toHaveBeenCalled();
       expect(resumedClient.resumeCompletion).not.toHaveBeenCalled();
+      expect(mockGenerationJobManager.markProviderExecutionDrained).toHaveBeenCalledTimes(1);
       expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
         CONVO_ID,
         expect.stringContaining('Retry the request and review the action again'),

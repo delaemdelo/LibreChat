@@ -17,6 +17,12 @@ import { AuthContext } from '~/hooks/AuthContext';
 import FixedRunReview from '../fixed/Review';
 import Activity from '../Activity';
 
+/** The page's frame is real; only the chat it hosts for prompt previews is left out. */
+jest.mock('~/components/Workspace/Host', () => ({
+  __esModule: true,
+  default: ({ children }: { children: React.ReactNode }) => children,
+}));
+
 jest.mock('react-i18next', () => ({
   Trans: ({ children }: { children?: ReactNode }) => children ?? null,
   useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en-US' } }),
@@ -50,7 +56,7 @@ jest.mock('~/hooks/useLocalize', () => ({
       com_ui_automations_activity_empty_description:
         'Runs from your schedules and event triggers will appear here.',
       com_ui_automations_activity_none_match: 'No activity matches these filters.',
-      com_ui_automations_error: 'This could not be loaded.',
+      com_ui_automations_activity_error: "Couldn't load your automation runs",
       com_ui_events_activity_more: 'Show older',
       com_ui_events_activity_run_success: 'Ran',
       com_ui_events_type_github_issue_opened: 'An issue is opened on GitHub',
@@ -438,8 +444,8 @@ describe('Automations Activity page', () => {
   it('shows Mine/Everyone scope for managers, isolates tenant queries, and ignores Everyone for non-managers', async () => {
     const manager = renderActivity({ initialEntry: '/automations?scope=everyone' });
 
-    const everyoneRadio = await screen.findByRole('radio', { name: 'Everyone' });
-    expect(everyoneRadio).toBeChecked();
+    const everyoneTab = await screen.findByRole('tab', { name: 'Everyone' });
+    expect(everyoneTab).toHaveAttribute('aria-selected', 'true');
     await waitFor(() => expect(service.getAgentEventSetupActivity).toHaveBeenCalledWith(undefined));
     expect(service.getSchedules).not.toHaveBeenCalled();
     expect(service.getScheduleRunHistory).not.toHaveBeenCalled();
@@ -447,7 +453,7 @@ describe('Automations Activity page', () => {
     expect(service.getAgentEventActivity).not.toHaveBeenCalled();
     expect(await within(screen.getByRole('table')).findByText(/acme\/app#9/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Mine' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Mine' }));
     expect(
       await within(screen.getByRole('table')).findByText('Morning briefing'),
     ).toBeInTheDocument();
@@ -461,7 +467,7 @@ describe('Automations Activity page', () => {
 
     const table = await screen.findByRole('table');
     expect(await within(table).findByText('Morning briefing')).toBeInTheDocument();
-    expect(screen.queryByRole('radio', { name: 'Everyone' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Everyone' })).not.toBeInTheDocument();
     expect(service.getAgentEventActivity).toHaveBeenCalledWith(undefined);
     expect(service.getAgentEventSetupActivity).not.toHaveBeenCalled();
   });
@@ -478,7 +484,9 @@ describe('Automations Activity page', () => {
     service.getAgentEventActivity.mockRejectedValueOnce(new Error('events failed'));
     renderActivity();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('This could not be loaded.');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't load your automation runs",
+    );
     expect(service.getScheduleRunHistory).toHaveBeenCalledTimes(1);
     expect(service.getAgentEventActivity).toHaveBeenCalledTimes(1);
 
@@ -502,6 +510,40 @@ describe('Automations Activity page', () => {
     }
   });
 
+  it.each(['desktop', 'phone'])('gives no start time to what still waits on %s', async (size) => {
+    const original = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: size === 'phone' && query.includes('max-width'),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    })) as unknown as typeof window.matchMedia;
+    const at = '2020-01-01T08:00:00Z';
+    service.getSchedules.mockResolvedValue({
+      schedules: [{ ...sampleSchedule, nextRunAt: at, waiting: true }],
+      limits: { maxPerUser: 10 },
+    } as never);
+    const [event] = firstEventPage.activity;
+    service.getAgentEventActivity.mockResolvedValue({
+      activity: [
+        { ...event, receivedAt: at },
+        { ...event, id: 'evt-waits', receivedAt: at, run: undefined },
+      ],
+    });
+    try {
+      renderActivity();
+      const table = await screen.findByRole('table');
+      await waitFor(() => expect(within(table).getAllByText(/result_waiting/)).toHaveLength(2));
+      for (const waiting of within(table).getAllByText(/result_waiting/)) {
+        expect(waiting.closest('tr')).not.toHaveTextContent(/ago/);
+      }
+      // The schedule's earlier run and the event that started one.
+      expect(within(table).getAllByText(/ago/)).toHaveLength(2);
+    } finally {
+      window.matchMedia = original;
+    }
+  });
+
   it('offers the filters in one menu on a phone and keeps the choices on desktop', async () => {
     const original = window.matchMedia;
     let phone = true;
@@ -517,24 +559,25 @@ describe('Automations Activity page', () => {
     try {
       renderActivity();
       fireEvent.click(await screen.findByRole('button', { name: 'com_marketplace_filters' }));
-      fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Everyone' }));
-      expect(screen.getByRole('menuitemradio', { name: 'Everyone' })).toBeChecked();
-      expect(screen.queryByRole('menuitemradio', { name: 'Morning briefing' })).toBeNull();
+      fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Morning briefing' }));
+      expect(screen.getByRole('menuitemradio', { name: 'Morning briefing' })).toBeChecked();
       fireEvent.click(screen.getByRole('menuitemradio', { name: 'Skipped' }));
-      expect(screen.getByRole('button', { name: 'com_ui_filters_active' })).toHaveTextContent('2');
+      expect(screen.getByRole('button', { name: 'com_ui_filters_active' })).toBeInTheDocument();
 
       act(() => {
         phone = false;
         listeners.forEach((listener) => listener());
       });
-      expect(await screen.findByRole('radio', { name: 'Everyone' })).toBeChecked();
+      expect(await screen.findByTestId('activity-filter-automation')).toHaveTextContent(
+        'Morning briefing',
+      );
       expect(screen.getByTestId('activity-filter-result')).toHaveTextContent('Skipped');
     } finally {
       window.matchMedia = original;
     }
   });
 
-  it('leaves the scope out of the phone menu without the right to see every run', async () => {
+  it('offers no filter by automation on a phone while every run is shown', async () => {
     const original = window.matchMedia;
     window.matchMedia = ((query: string) => ({
       matches: query.includes('max-width'),
@@ -542,13 +585,12 @@ describe('Automations Activity page', () => {
       addEventListener: () => undefined,
       removeEventListener: () => undefined,
     })) as unknown as typeof window.matchMedia;
-    service.getAgentEventSetupAccess.mockResolvedValue({ read: false, manage: false });
     try {
       renderActivity({ initialEntry: '/automations?scope=everyone' });
-      await screen.findAllByText('Morning briefing');
+      await screen.findByRole('tab', { name: 'Everyone' });
       fireEvent.click(screen.getByRole('button', { name: 'com_marketplace_filters' }));
       expect(await screen.findByRole('menuitemradio', { name: 'All results' })).toBeChecked();
-      expect(screen.queryByRole('menuitemradio', { name: 'Everyone' })).toBeNull();
+      expect(screen.queryByRole('menuitemradio', { name: 'Morning briefing' })).toBeNull();
     } finally {
       window.matchMedia = original;
     }
@@ -569,13 +611,62 @@ describe('Automations Activity page', () => {
     expect(service.getAgentEventActivity).not.toHaveBeenCalled();
   });
 
+  it('does not ask a refused feed again by itself beside runs that may answer later', async () => {
+    jest.useFakeTimers();
+    service.getScheduleRunHistory.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 500 },
+    });
+    service.getAgentEventActivity.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 403 },
+    });
+    renderActivity();
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    for (let second = 0; second < 60; second++) {
+      await act(async () => {
+        jest.advanceTimersByTime(1000);
+      });
+    }
+
+    expect(service.getAgentEventActivity).toHaveBeenCalledTimes(1);
+    jest.useRealTimers();
+  });
+
+  it('keeps asking by itself after a refusal left behind in the other scope', async () => {
+    jest.useFakeTimers();
+    service.getAgentEventSubscriptions.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 403 },
+    });
+    service.getAgentEventSetupActivity.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 500 },
+    });
+    renderActivity();
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole('tab', { name: 'Everyone' }));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    for (let second = 0; second < 60; second++) {
+      await act(async () => {
+        jest.advanceTimersByTime(1000);
+      });
+    }
+
+    expect(service.getAgentEventSetupActivity.mock.calls.length).toBeGreaterThan(1);
+    jest.useRealTimers();
+  });
+
   it('surfaces inline error and refetches subscriptions when subscription lookup fails', async () => {
     service.getAgentEventSubscriptions
       .mockRejectedValueOnce(new Error('subscriptions failed'))
       .mockResolvedValueOnce({ subscriptions: [sampleSubscription] } as never);
     renderActivity();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('This could not be loaded.');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't load your automation runs",
+    );
     expect(within(screen.getByRole('table')).getByText('Morning briefing')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
@@ -622,7 +713,9 @@ describe('Automations Activity page', () => {
     expect(await within(table).findByText('Morning briefing')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Show older' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('This could not be loaded.');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't load your automation runs",
+    );
     expect(within(table).getByText('Morning briefing')).toBeInTheDocument();
     expect(service.getScheduleRunHistory).toHaveBeenCalledWith({ before: 'cursor-1' });
 

@@ -83,6 +83,7 @@ jest.mock('~/hooks', () => ({
       com_ui_events_reply_unavailable: 'Reply is not available for this connection.',
       com_ui_events_allow_watch: 'Allow watching',
       com_ui_events_grant_title: 'Tool access',
+      com_ui_events_needs_grant: 'Runs without tools',
       com_ui_events_needs_regrant: 'Changed: allow tools again',
       com_ui_events_test: 'Test with a sample event',
       com_ui_events_test_run: 'Run test',
@@ -171,6 +172,7 @@ jest.mock('librechat-data-provider', () => ({
     ...jest.requireActual('librechat-data-provider').dataService,
     getAgentEventSubscriptions: jest.fn(),
     createAgentEventSubscription: jest.fn(),
+    getAgentEventSubscriptionOffer: jest.fn(),
     updateAgentEventSubscription: jest.fn(),
     deleteAgentEventSubscription: jest.fn(),
     getAgentEventSubscriptionGrant: jest.fn(),
@@ -216,7 +218,7 @@ function makeGrant(state: RunGrantView['state']): RunGrantView {
     allowed: {},
     changed: {},
     asking: {},
-    tools: { offered: [], allowed: [] },
+    tools: { offered: ['web_search'], allowed: [] },
     everything: true,
     approval: false,
     required: false,
@@ -408,6 +410,20 @@ describe('EventPanelEditor', () => {
     const dialog = await screen.findByRole('alertdialog');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(service.deleteAgentEventSubscription).toHaveBeenCalledWith('sub-1'));
+  });
+
+  it('states that a follow the agent set up runs without tools, and warns about any other', async () => {
+    const grant = makeGrant('missing');
+    grant.tools.offered = ['web_search'];
+    service.getAgentEventSubscriptionGrant.mockResolvedValue(grant);
+    const own = renderEditor();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Runs without tools');
+    own.unmount();
+    renderEditor({ subscription: { ...existingSub, madeBy: 'agent' } });
+    const note = await screen.findByRole('note');
+    expect(note).toHaveTextContent('Runs without tools');
+    expect(within(note).getByRole('button', { name: 'Tool access' })).toBeEnabled();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('disables Tool access and Delete while an Active toggle is in flight', async () => {

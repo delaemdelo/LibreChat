@@ -131,6 +131,7 @@ describe.each(['index', 'experimental'])('%s recovery loop shutdown wiring', (en
         configureServerTimeouts: () => {},
         setupGracefulShutdown: () => events.push('setupGracefulShutdown'),
         GenerationJobManager: {
+          setExpiryReasonWriter() {},
           setApprovalExpiredHandler() {},
           setAdmissionGuard() {},
           setTerminalHostActionHandler() {},
@@ -596,6 +597,7 @@ describe.each(['index', 'experimental'])('%s recovery loop shutdown wiring', (en
         shellOpenerHeaders: () => ({}),
         configureServerTimeouts: () => {},
         GenerationJobManager: {
+          setExpiryReasonWriter() {},
           setApprovalExpiredHandler() {},
           setAdmissionGuard() {},
           setTerminalHostActionHandler() {},
@@ -800,6 +802,8 @@ describe('e2e/setup/start-server.js centralized shutdown wiring', () => {
     scheduleTickClose,
     onApiRequire,
     requireRedisError,
+    streams = { isRedis: true },
+    clock = Date,
   }) {
     const events = [];
     const exportsObj = {};
@@ -881,6 +885,10 @@ describe('e2e/setup/start-server.js centralized shutdown wiring', () => {
               },
             };
           }
+          if (id === './mongo') {
+            const { stopMongo } = require('../../e2e/setup/mongo');
+            return { stopMongo, createFolder: async () => 'librechat-e2e-mongo-test' };
+          }
           if (id === '@librechat/api') {
             return {
               setupGracefulShutdown,
@@ -890,7 +898,7 @@ describe('e2e/setup/start-server.js centralized shutdown wiring', () => {
               ioredisClient: requireRedisError
                 ? { ping: async () => Promise.reject(requireRedisError) }
                 : { ping: async () => 'PONG' },
-              GenerationJobManager: { isRedis: true },
+              GenerationJobManager: streams,
             };
           }
           if (id.endsWith('api/server/index.js')) {
@@ -913,6 +921,7 @@ describe('e2e/setup/start-server.js centralized shutdown wiring', () => {
         setTimeout,
         clearTimeout,
         URL,
+        Date: clock,
       },
       { filename: startServerFile },
     );
@@ -1016,6 +1025,43 @@ describe('e2e/setup/start-server.js centralized shutdown wiring', () => {
     await startServer();
 
     expect(events).toEqual(['mongo-stop', 'launcher-exit:1']);
+  });
+
+  it.each([
+    ['starts when the app chooses Redis streams late', true, ['configured', 'started']],
+    [
+      'stops when the app chooses streams in memory',
+      false,
+      ['configured', 'mongo-stop', 'launcher-exit:1', 'started'],
+    ],
+    [
+      'stops when the app never chooses its streams',
+      undefined,
+      ['mongo-stop', 'launcher-exit:1', 'started'],
+    ],
+  ])('%s', async (_name, isRedis, expected) => {
+    const streams = { isRedis: false, configure: (next) => Object.assign(streams, next) };
+    /** Each look at the clock takes the launcher twenty seconds on. */
+    let time = 0;
+    const { startServer, events } = loadE2eLauncher({
+      env: { E2E_REQUIRE_REDIS_STREAMS: 'true' },
+      streams,
+      clock: { now: () => (time += 20_000) },
+      onApiRequire: (ev) => {
+        if (isRedis === undefined) {
+          return;
+        }
+        setTimeout(() => {
+          ev.push('configured');
+          streams.configure({ isRedis });
+        }, 120);
+      },
+    });
+
+    await startServer();
+    events.push('started');
+
+    expect(events).toEqual(expected);
   });
 
   it('still stops memory MongoDB if create() resolves while an earlier post-drain task is running', async () => {

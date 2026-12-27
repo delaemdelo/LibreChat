@@ -3,12 +3,10 @@ import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
 import { PermissionTypes, Permissions } from 'librechat-data-provider';
 import {
-  Alert,
   Button,
   Chip,
   Dropdown,
   EmptyState,
-  Radio,
   TooltipAnchor,
   VirtualizedDataTable,
 } from '@librechat/client';
@@ -20,12 +18,11 @@ import {
   Info,
   OctagonAlert,
   TriangleAlert,
-  UserRound,
-  Users,
   Workflow,
 } from 'lucide-react';
 import type { TableColumn } from '@librechat/client';
 import type { ActivityResultFilter, ActivityRow } from './activityRows';
+import type { WorkspaceTab } from '~/components/Workspace/Tabs';
 import type { FilterGroup } from '~/components/ui';
 import {
   useAllEventSubscriptions,
@@ -36,15 +33,19 @@ import { schedulesEnabled, fixedSchedulesEnabled } from '~/components/SidePanel/
 import { useGetStartupConfig, useScheduleRunHistory, useSchedulesQuery } from '~/data-provider';
 import { useAuthContext, useClockFormat, useHasAccess, useLocalize } from '~/hooks';
 import { buildActivityRows, filterActivityRows } from './activityRows';
+import { WorkspaceActions } from '~/components/Workspace/presentation';
+import { leadingError, useKeptFailure } from '~/hooks/useLoadFailure';
 import useRunSync from '~/components/SidePanel/Schedules/useRunSync';
 import GuardedLink from '~/components/Workspace/Page/GuardedLink';
-import OpenSidebar from '~/components/Chat/Menus/OpenSidebar';
 import useDrawerViewport from '~/hooks/Nav/useDrawerViewport';
 import { ProviderIcon } from '~/components/Events/Provider';
+import WorkspaceShell from '~/components/Workspace/Shell';
+import { FilterMenu, useRefresh } from '~/components/ui';
+import WorkspaceTabs from '~/components/Workspace/Tabs';
 import useAgentsMap from '~/hooks/Agents/useAgentsMap';
 import { cn, getMessageTimestamp } from '~/utils';
+import LoadError from '~/components/ui/LoadError';
 import { FIXED_RUN_PARAM } from './fixed/route';
-import { FilterMenu } from '~/components/ui';
 import { subscriptionTitle } from './items';
 import { resultWords } from './results';
 import Line from './Line';
@@ -57,6 +58,7 @@ const resultIcons: Record<ActivityResultFilter, React.ReactNode> = {
   progress: <Info />,
   success: <CircleCheck />,
   failed: <OctagonAlert />,
+  stopped: <Info />,
   skipped: <TriangleAlert />,
   missed: <TriangleAlert />,
 };
@@ -67,7 +69,7 @@ const resultIcons: Record<ActivityResultFilter, React.ReactNode> = {
  * with result and automation (`?automation=`) filters, managers' Mine/Everyone scope (`?scope=everyone`),
  * and dual cursor paging across schedules and event activity.
  */
-export default function Activity() {
+function ActivityRuns() {
   const localize = useLocalize();
   const { i18n } = useTranslation();
   const hour12 = useClockFormat();
@@ -139,10 +141,11 @@ export default function Activity() {
       : [];
     return buildActivityRows({
       scheduleRuns,
-      schedulesById,
+      schedulesById: includeScheduleRuns ? schedulesById : new Map(),
       eventEntries,
       nameOf,
       localize,
+      locale: i18n.language,
     });
   }, [
     includeScheduleRuns,
@@ -152,6 +155,7 @@ export default function Activity() {
     schedulesById,
     nameOf,
     localize,
+    i18n.language,
   ]);
 
   const automationOptions = useMemo(() => {
@@ -221,7 +225,7 @@ export default function Activity() {
     [allRows, resultFilter, selectedAutomation],
   );
 
-  const setScope = (next: string) => {
+  const setScope = (next: ActivityScope) => {
     setNextPageError({ history: false, feedScope: null });
     setParams((prev) => {
       const copy = new URLSearchParams(prev);
@@ -251,49 +255,35 @@ export default function Activity() {
   const hasFilters = resultFilter !== 'all' || selectedAutomation !== 'all';
   const choosesScope = canEveryone && !onlyEveryone;
   const choosesAutomation = scope === 'mine' && automationOptions.length > 1;
-  const scopeOptions = [
-    { value: 'mine', label: localize('com_ui_automations_scope_mine') },
-    { value: 'everyone', label: localize('com_ui_automations_scope_everyone') },
+  const scopes: WorkspaceTab<ActivityScope>[] = [
+    { id: 'mine', label: localize('com_ui_automations_scope_mine') },
+    { id: 'everyone', label: localize('com_ui_automations_scope_everyone') },
   ];
   const resultOptions: Array<{ value: ActivityResultFilter; label: string }> = [
     { value: 'all', label: localize('com_ui_automations_all_results') },
     { value: 'progress', label: localize(resultWords.progress) },
     { value: 'success', label: localize(resultWords.ran) },
     { value: 'failed', label: localize(resultWords.failed) },
+    { value: 'stopped', label: localize(resultWords.stopped) },
     { value: 'skipped', label: localize(resultWords.skipped) },
     { value: 'missed', label: localize(resultWords.missed) },
   ];
   const setResult = (value: string) => setResultFilter(value as ActivityResultFilter);
   const clearFilters = () => {
     setResultFilter('all');
-    if (choosesScope && scope === 'everyone') {
-      setScope('mine');
-    } else {
-      setAutomation('all');
-    }
+    setAutomation('all');
   };
   /** The desktop toolbar's controls, in the one menu a phone has room for. */
   const filterMenu = () => {
-    const groups: FilterGroup[] = [];
-    if (choosesScope) {
-      groups.push({
-        id: 'scope',
-        label: localize('com_ui_show'),
-        value: scope,
-        options: scopeOptions.map((option) => ({
-          ...option,
-          icon: option.value === 'mine' ? <UserRound /> : <Users />,
-        })),
-        onChange: setScope,
-      });
-    }
-    groups.push({
-      id: 'result',
-      label: localize('com_ui_automations_col_result'),
-      value: resultFilter,
-      options: resultOptions.map((option) => ({ ...option, icon: resultIcons[option.value] })),
-      onChange: setResult,
-    });
+    const groups: FilterGroup[] = [
+      {
+        id: 'result',
+        label: localize('com_ui_automations_col_result'),
+        value: resultFilter,
+        options: resultOptions.map((option) => ({ ...option, icon: resultIcons[option.value] })),
+        onChange: setResult,
+      },
+    ];
     /** Last, as the one group that can be long. */
     if (choosesAutomation) {
       groups.push({
@@ -307,10 +297,7 @@ export default function Activity() {
         onChange: setAutomation,
       });
     }
-    const active =
-      (choosesScope && scope === 'everyone' ? 1 : 0) +
-      (selectedAutomation !== 'all' ? 1 : 0) +
-      (resultFilter !== 'all' ? 1 : 0);
+    const active = (selectedAutomation !== 'all' ? 1 : 0) + (resultFilter !== 'all' ? 1 : 0);
     return <FilterMenu groups={groups} active={active} onClear={clearFilters} />;
   };
 
@@ -327,7 +314,16 @@ export default function Activity() {
   const eventFailed =
     (includeEventFeed && (feed.isError || feedNextPageError)) ||
     (includeSubscriptions && subscriptions.isError);
-  const failed = accessFailed || scheduleFailed || eventFailed;
+  const isError = accessFailed || scheduleFailed || eventFailed;
+  /* Only the requests of the scope on screen, which are the ones Retry asks: a query left behind
+     in the other scope keeps its error. */
+  const loadError = leadingError(
+    accessFailed ? access.error : null,
+    includeScheduleRuns ? schedules.error : null,
+    includeScheduleRuns ? history.error : null,
+    includeEventFeed ? feed.error : null,
+    includeSubscriptions ? subscriptions.error : null,
+  );
   const retrying =
     (needsAccessCheck && access.isFetching) ||
     schedules.isFetching ||
@@ -372,7 +368,7 @@ export default function Activity() {
     await Promise.all(tasks);
   }, [includeScheduleRuns, includeEventFeed, scope, history, feed]);
 
-  const retry = () => {
+  const refetch = () => {
     if (accessFailed) {
       void access.refetch();
     }
@@ -406,6 +402,8 @@ export default function Activity() {
       }
     }
   };
+  const retry = useRefresh({ isError, isFetching: retrying, refetch }, scope);
+  const failure = useKeptFailure(loadError, retry);
 
   const columns = useMemo<TableColumn<ActivityRow, unknown>[]>(() => {
     const reviews = (item: ActivityRow) => canReviewFixed && item.fixedPauseRunId != null;
@@ -434,6 +432,8 @@ export default function Activity() {
         </Button>
       );
     };
+    const startOf = (item: ActivityRow) =>
+      item.waits ? null : getMessageTimestamp(item.at, i18n.language, hour12);
     const all: TableColumn<ActivityRow, unknown>[] = [
       {
         accessorKey: 'name',
@@ -444,7 +444,6 @@ export default function Activity() {
           : { isRowHeader: true, width: 42 },
         cell: ({ row }) => {
           const item = row.original;
-          const ts = getMessageTimestamp(item.at, i18n.language, hour12);
           return (
             <div
               data-testid="event-activity-entry"
@@ -467,7 +466,7 @@ export default function Activity() {
                 <span dir="auto" className="text-text-primary truncate text-sm font-medium">
                   {item.name}
                 </span>
-                <Line item={item} time={ts?.relative} phone={mobile} />
+                <Line item={item} phone={mobile} />
                 {/* Longer than any result, so beside one it would take the width of every name. */}
                 {mobile && reviews(item) && openChat(item)}
               </div>
@@ -486,9 +485,15 @@ export default function Activity() {
           if (!mobile) {
             return chip;
           }
+          const ts = startOf(row.original);
           return (
             <div className="flex flex-col items-start py-1">
               {chip}
+              {ts != null && (
+                <time dateTime={ts.iso} className="text-text-secondary mt-1 text-xs tabular-nums">
+                  {ts.relative}
+                </time>
+              )}
               {!reviews(row.original) && openChat(row.original)}
             </div>
           );
@@ -500,7 +505,7 @@ export default function Activity() {
         enableSorting: false,
         meta: { width: 18, desktopOnly: true },
         cell: ({ row }) => {
-          const ts = getMessageTimestamp(row.original.at, i18n.language, hour12);
+          const ts = startOf(row.original);
           if (ts == null) {
             return null;
           }
@@ -529,15 +534,8 @@ export default function Activity() {
   }, [localize, i18n.language, hour12, canReviewFixed, mobile]);
 
   const renderContent = () => {
-    if (failed && allRows.length === 0) {
-      return (
-        <div className="flex flex-col items-start gap-2 pt-2">
-          <Alert variant="error">{localize('com_ui_automations_error')}</Alert>
-          <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={retry}>
-            {localize('com_ui_retry')}
-          </Button>
-        </div>
-      );
+    if (failure && allRows.length === 0) {
+      return <LoadError title={localize('com_ui_automations_activity_error')} failure={failure} />;
     }
     if (!loading && allRows.length === 0) {
       return (
@@ -548,12 +546,9 @@ export default function Activity() {
         />
       );
     }
-    const errorBanner = failed ? (
-      <div className="mb-3 flex flex-col items-start gap-2">
-        <Alert variant="error">{localize('com_ui_automations_error')}</Alert>
-        <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={retry}>
-          {localize('com_ui_retry')}
-        </Button>
+    const errorBanner = failure ? (
+      <div className="mb-3">
+        <LoadError beside title={localize('com_ui_automations_activity_error')} failure={failure} />
       </div>
     ) : null;
 
@@ -590,6 +585,7 @@ export default function Activity() {
             columns={columns}
             data={rows}
             className="max-h-none"
+            surface="page"
             isLoading={loading}
             getRowId={(row) => row.id}
             hasNextPage={hasNextPage}
@@ -598,7 +594,7 @@ export default function Activity() {
             config={{
               search: { enableSearch: false },
               selection: { enableRowSelection: false, showCheckboxes: false },
-              virtualization: { rowHeight: 56, measureRows: mobile },
+              virtualization: { rowHeight: mobile ? 80 : 56, measureRows: mobile },
             }}
           />
           {hasNextPage && !loading && (
@@ -620,51 +616,56 @@ export default function Activity() {
   };
 
   return (
-    <main
-      data-testid="automations-activity-page"
-      className="bg-surface-primary-alt text-text-primary flex h-full min-h-0 flex-col"
+    <section
+      className="flex h-full min-h-0 flex-col"
+      aria-label={localize('com_ui_events_activity')}
     >
-      <header className="border-border-light shrink-0 border-b">
-        <div className="mx-auto flex min-h-(--chrome-bar-h) w-full max-w-6xl flex-wrap items-center gap-2 px-4 py-2 md:px-6">
-          {mobile && <OpenSidebar />}
-          <h1 className="text-text-primary text-base font-semibold">
-            {localize('com_ui_events_activity')}
-          </h1>
-          {mobile ? (
-            <div className="ms-auto">{filterMenu()}</div>
-          ) : (
-            <div className="ms-auto flex flex-wrap items-center gap-2">
-              {choosesScope && (
-                <Radio
-                  value={scope}
-                  onChange={setScope}
-                  aria-label={localize('com_ui_automations_activity_scope')}
-                  options={scopeOptions}
-                />
-              )}
-              {choosesAutomation && (
-                <Dropdown
-                  value={selectedAutomation}
-                  onChange={setAutomation}
-                  ariaLabel={localize('com_ui_automations_filter_automation')}
-                  testId="activity-filter-automation"
-                  options={automationOptions}
-                />
-              )}
+      <WorkspaceActions>
+        {mobile ? (
+          filterMenu()
+        ) : (
+          <>
+            {choosesAutomation && (
               <Dropdown
-                value={resultFilter}
-                onChange={setResult}
-                ariaLabel={localize('com_ui_automations_filter_result')}
-                testId="activity-filter-result"
-                options={resultOptions}
+                value={selectedAutomation}
+                onChange={setAutomation}
+                ariaLabel={localize('com_ui_automations_filter_automation')}
+                shape="default"
+                testId="activity-filter-automation"
+                options={automationOptions}
               />
-            </div>
-          )}
-        </div>
-      </header>
-      <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-y-auto px-4 pt-5 md:px-6">
-        {renderContent()}
-      </div>
-    </main>
+            )}
+            <Dropdown
+              value={resultFilter}
+              onChange={setResult}
+              ariaLabel={localize('com_ui_automations_filter_result')}
+              shape="default"
+              testId="activity-filter-result"
+              options={resultOptions}
+            />
+          </>
+        )}
+      </WorkspaceActions>
+      <WorkspaceTabs
+        label={localize('com_ui_automations_activity_scope')}
+        tabs={choosesScope ? scopes : scopes.filter(({ id }) => id === scope)}
+        selected={scope}
+        onSelect={setScope}
+      >
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-5">{renderContent()}</div>
+      </WorkspaceTabs>
+    </section>
+  );
+}
+
+/** `/workspace/automations/activity`: every run, in the same frame as the other full pages. */
+export default function Activity() {
+  const localize = useLocalize();
+  return (
+    <div data-testid="automations-activity-page" className="h-full min-h-0">
+      <WorkspaceShell section="activity" title={localize('com_ui_events_activity')}>
+        <ActivityRuns />
+      </WorkspaceShell>
+    </div>
   );
 }

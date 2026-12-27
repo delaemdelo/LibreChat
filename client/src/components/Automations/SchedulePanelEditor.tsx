@@ -31,12 +31,14 @@ import {
   useUnloadGuard,
 } from '~/components/Workspace/Page/guard';
 import {
+  describeLateness,
   formatRunInstant,
   formatScheduleDay,
   formatScheduleDayNarrow,
 } from '~/components/SidePanel/Schedules/cadence';
-import { CHAT_RUNS, activityRunLabels } from '~/components/SidePanel/Agents/Events/labels';
 import ScheduleMCPRecovery from '~/components/SidePanel/Schedules/ScheduleMCPRecovery';
+import { CHAT_RUNS, runLabel } from '~/components/SidePanel/Agents/Events/labels';
+import ScheduleMCPWait from '~/components/SidePanel/Schedules/ScheduleMCPWait';
 import DeleteSchedule from '~/components/SidePanel/Schedules/DeleteSchedule';
 import { useScheduleRunHistory, useSchedulesQuery } from '~/data-provider';
 import useScheduleActions from '~/components/SidePanel/Schedules/actions';
@@ -46,6 +48,7 @@ import { DEFAULT_CRON } from '~/components/SidePanel/Schedules/values';
 import useScheduleView from '~/components/SidePanel/Schedules/view';
 import useScheduleForm from '~/components/SidePanel/Schedules/form';
 import { ToolFields } from '~/components/SidePanel/Schedules/Tools';
+import DateField from '~/components/SidePanel/Schedules/DateField';
 import { FieldLabel } from '~/components/Workspace/Page/Field';
 import Consent from '~/components/SidePanel/Schedules/Consent';
 import useDrawerViewport from '~/hooks/Nav/useDrawerViewport';
@@ -245,6 +248,8 @@ function SchedulePanelBody({
   } = f;
 
   const current = live ?? base;
+  /** The due run, while it waits for a server: it is told about instead of the last run. */
+  const waits = current?.mcpWait;
   const view = useScheduleView(current ?? PLACEHOLDER);
   const actions = useScheduleActions(current ?? PLACEHOLDER, (updated) => {
     f.adopt(updated);
@@ -267,7 +272,7 @@ function SchedulePanelBody({
       {
         id: `last:${current.id}:${current.lastRun.firedAt}`,
         scheduleId: current.id,
-        scheduledFor: current.lastRun.firedAt,
+        scheduledFor: current.lastRun.scheduledFor ?? current.lastRun.firedAt,
         firedAt: current.lastRun.firedAt,
         status: current.lastRun.status,
         conversationId: current.lastRun.conversationId,
@@ -315,9 +320,9 @@ function SchedulePanelBody({
   const watchedName = watch('name');
   const invalid = isSubmitted && Object.keys(errors).length > 0;
   const pending = isDirty || (authorization.enabled && authorization.unsaved);
-  const saveDisabled = !f.canSubmit || actions.toggling || (!isNew && !pending);
+  const saveDisabled = !f.filled || !f.canSubmit || actions.toggling || (!isNew && !pending);
   const heading = localize(isNew ? 'com_ui_schedule_new' : 'com_ui_schedule_edit');
-  const headerTitle = base?.name || watchedName || localize('com_ui_schedule_new');
+  const headerTitle = base?.name || watchedName || localize('com_ui_automations_new');
   const canInspectConsent = !isNew && (consentEnabled || base?.hasMCPConsent === true);
 
   const unsaved = pending && !readOnly;
@@ -447,11 +452,28 @@ function SchedulePanelBody({
               </div>
             </Alert>
           )}
-          {(f.mcpRecoveryOutcomes.length > 0 || actions.outcomes.length > 0) && (
+          {waits != null && (
+            <Alert variant="info">
+              <ScheduleMCPWait
+                wait={waits}
+                strict={current?.mcpStrict === true}
+                busy={actions.deciding}
+                onDecide={readOnly ? undefined : actions.decide}
+              />
+            </Alert>
+          )}
+          {(f.mcpRecoveryOutcomes.length > 0 || (waits == null && actions.outcomes.length > 0)) && (
             <Alert variant="warning">
               <ScheduleMCPRecovery
+                passed={current?.lastRun?.status === 'skipped_mcp'}
                 outcomes={
                   f.mcpRecoveryOutcomes.length > 0 ? f.mcpRecoveryOutcomes : actions.outcomes
+                }
+                at={current?.lastRun?.firedAt}
+                onRunAgain={
+                  readOnly || pending || busy || actions.running
+                    ? undefined
+                    : () => actions.runNow()
                 }
                 fallbackAgentId={base?.agent_id ?? selectedAgentId}
                 agentNames={f.mcpRecoveryOutcomes.length > 0 ? agents.names : agentNames}
@@ -579,6 +601,19 @@ function SchedulePanelBody({
                   />
                 </div>
               )}
+              {frequency === 'once' && (
+                <div className="flex flex-col gap-1">
+                  <Label id="schedule-panel-date-label" variant="secondary">
+                    {localize('com_ui_date')}
+                  </Label>
+                  <DateField
+                    f={f}
+                    id="schedule-panel-date"
+                    labelledBy="schedule-panel-date-label"
+                    describedBy={problem ? 'schedule-panel-cadence-message' : undefined}
+                  />
+                </div>
+              )}
               {!isCron && (
                 <div className="flex flex-col gap-1">
                   <Label id="schedule-panel-time-label" variant="secondary">
@@ -647,6 +682,20 @@ function SchedulePanelBody({
                   )}
                 />
               </div>
+              {cadence.canEnd && (
+                <div className="flex flex-col gap-1">
+                  <Label id="schedule-panel-end-label" variant="secondary">
+                    {localize('com_ui_schedule_ends')}
+                  </Label>
+                  <DateField
+                    f={f}
+                    id="schedule-panel-end"
+                    name="endDate"
+                    labelledBy="schedule-panel-end-label"
+                    describedBy={cadence.endError ? 'schedule-panel-cadence-message' : undefined}
+                  />
+                </div>
+              )}
               {problem != null ? (
                 <p
                   id="schedule-panel-cadence-message"
@@ -871,24 +920,53 @@ function SchedulePanelBody({
                   </Label>
                   {current.enabled && view.nextRun != null && (
                     <span className="text-text-secondary text-xs">
-                      {localize('com_ui_automations_next_run_in', { 0: view.nextRun.relative })}
+                      {current.waiting
+                        ? view.nextRun.full
+                        : localize('com_ui_automations_next_run_in', { 0: view.nextRun.relative })}
                     </span>
                   )}
                 </div>
-                <Switch
-                  id="schedule-panel-enabled"
-                  aria-labelledby="schedule-panel-enabled-label"
-                  checked={current.enabled}
-                  disabled={!canWrite || busy}
-                  aria-busy={actions.toggling}
-                  onCheckedChange={(checked) => {
-                    if (busy) {
-                      return;
-                    }
-                    actions.toggle(checked);
-                  }}
-                />
+                {current.finishedAt != null ? (
+                  <span className="text-text-secondary text-sm">
+                    {localize('com_ui_schedule_finished')}
+                  </span>
+                ) : (
+                  <Switch
+                    id="schedule-panel-enabled"
+                    aria-labelledby="schedule-panel-enabled-label"
+                    checked={current.enabled}
+                    disabled={!canWrite || busy}
+                    aria-busy={actions.toggling}
+                    onCheckedChange={(checked) => {
+                      if (busy) {
+                        return;
+                      }
+                      actions.toggle(checked);
+                    }}
+                  />
+                )}
               </div>
+              {current.origin != null && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-text-secondary text-xs">
+                    {localize('com_ui_schedule_origin')}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() =>
+                      askBeforeLeaving(() =>
+                        navigateMain(
+                          `/c/${encodeURIComponent(current.origin?.conversationId ?? '')}`,
+                        ),
+                      )
+                    }
+                  >
+                    {localize('com_ui_open')}
+                  </Button>
+                </div>
+              )}
 
               {canInspectConsent && (
                 <div>
@@ -955,11 +1033,16 @@ function SchedulePanelBody({
                         prefersMeridiem,
                       );
                       const why = passedReason(run);
+                      const note =
+                        why != null
+                          ? localize(why)
+                          : describeLateness(run, localize, i18n.language);
                       const isOk = run.status === 'success';
                       const isErr =
-                        run.status === 'error' ||
-                        run.status === 'interrupted' ||
-                        run.status === 'refused';
+                        !run.stopped &&
+                        (run.status === 'error' ||
+                          run.status === 'interrupted' ||
+                          run.status === 'refused');
                       return (
                         <li key={run.id} className="flex flex-col gap-0.5 py-0.5 text-xs">
                           <div className="flex items-center gap-2">
@@ -969,11 +1052,12 @@ function SchedulePanelBody({
                                 'size-2 shrink-0 rounded-full',
                                 isOk && 'bg-status-success',
                                 isErr && 'bg-status-error',
-                                !isOk && !isErr && 'bg-status-warning',
+                                run.stopped && 'bg-text-tertiary',
+                                !isOk && !isErr && !run.stopped && 'bg-status-warning',
                               )}
                             />
                             <span className="text-text-primary truncate font-medium">
-                              {localize(activityRunLabels[run.status])}
+                              {localize(runLabel(run))}
                             </span>
                             {run.conversationId != null && CHAT_RUNS.has(run.status) && (
                               <Button
@@ -1003,9 +1087,7 @@ function SchedulePanelBody({
                               />
                             )}
                           </div>
-                          {why != null && (
-                            <p className="text-text-secondary ps-4">{localize(why)}</p>
-                          )}
+                          {note != null && <p className="text-text-secondary ps-4">{note}</p>}
                         </li>
                       );
                     })}
@@ -1046,7 +1128,7 @@ function SchedulePanelBody({
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={actions.running || busy}
+                    disabled={actions.running || busy || waits != null}
                     onClick={() => actions.runNow()}
                   >
                     {actions.running ? (

@@ -84,6 +84,7 @@ import { fixedScheduleClaim } from './fixedSchedule';
 import { missingDefaults } from '~/utils/defaults';
 import { chatPlaceholder } from './responseTicket';
 import { durableWrite } from '~/utils/durability';
+import { dropMarkup } from './exhibit/markup';
 import logger from '~/config/winston';
 
 const CHAT_PUBLICATION_FIELDS = [
@@ -209,6 +210,8 @@ function validateAgentEventActorSuspension(
     throw new RangeError('Event actor suspension exceeds maximum payload size');
   }
 }
+
+type ReplyDates = Pick<IConversation, 'lastResponseAt' | 'updatedAt'>;
 
 type ConversationUpdateResult = {
   value:
@@ -964,12 +967,17 @@ export function createConversationMethods(
     filter: QueryFilter<IConversation>,
     responseMessageId: string,
     projection?: Record<string, 0 | 1>,
+    seed?: ReplyDates,
   ): Promise<{ stamp: Date; conversation: Partial<IConversation> } | null> {
     const replyFilter = { ...filter, isTemporary: { $ne: true } };
     for (;;) {
-      const current = await Conversation.findOne(replyFilter)
-        .select({ lastResponseAt: 1, updatedAt: 1 })
-        .lean<Pick<IConversation, 'lastResponseAt' | 'updatedAt'> | null>();
+      // A missed comparison invalidates the saved dates. Every retry reads the winner.
+      const current =
+        seed ??
+        (await Conversation.findOne(replyFilter)
+          .select({ lastResponseAt: 1, updatedAt: 1 })
+          .lean<ReplyDates | null>());
+      seed = undefined;
       if (!current) {
         return null;
       }
@@ -3469,6 +3477,13 @@ export function createConversationMethods(
                 lastSeenAt: 1,
                 updatedAt: 1,
               },
+              // The stamp runs outside the save session and cannot assume its writes are visible.
+              deps?.saveSession
+                ? undefined
+                : {
+                    lastResponseAt: conversation.lastResponseAt,
+                    updatedAt: conversation.updatedAt,
+                  },
             );
             if (stamped) {
               /* The caller hands this document to the client as the turn's conversation, and the
@@ -4458,7 +4473,7 @@ export function createConversationMethods(
       return result;
     } catch (error) {
       logger.error('[bulkSaveConvos] Error saving conversations in bulk', error);
-      throw new Error('Failed to save conversations in bulk.');
+      throw Object.assign(new Error('Failed to save conversations in bulk.'), { cause: error });
     }
   }
 
@@ -5324,6 +5339,12 @@ export function createConversationMethods(
         });
       } catch {
         logger.warn('[deleteConvos] Remembered approval cleanup failed.');
+      }
+
+      try {
+        await dropMarkup(mongoose, user, conversationIds);
+      } catch (error) {
+        logger.error('[deleteConvos] Artifact drawings deferred to the sweep', error);
       }
 
       // conversationIds lets callers run sibling cleanup that lives in higher layers

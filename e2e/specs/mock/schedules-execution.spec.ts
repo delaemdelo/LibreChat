@@ -5,7 +5,14 @@ import { expect, test } from '@playwright/test';
 import { ErrorTypes } from 'librechat-data-provider';
 import type { APIRequestContext, Page } from '@playwright/test';
 import { getRuntimeEnvPath } from '../../setup/env';
-import { getAccessToken, requestJson, replyPrompt, replyText } from './helpers';
+import {
+  getAccessToken,
+  messagesView,
+  replyPrompt,
+  replyText,
+  requestJson,
+  sendMessageAndWaitForCompletion,
+} from './helpers';
 import { loginAdmin, restoreRuntimeFilters, rewriteRuntimeConfig } from './content-filters.helpers';
 import { withMongo } from './db';
 import { openAutomations } from './automations.helpers';
@@ -61,22 +68,26 @@ async function readSchedule(page: Page, token: string, id: string): Promise<Sche
   return list.schedules.find((s) => s.id === id);
 }
 
-async function fireDueSchedule(request: APIRequestContext, scheduleId: string): Promise<string> {
+async function tickSchedules(request: APIRequestContext): Promise<void> {
   const { scheduleTickPort } = JSON.parse(fs.readFileSync(getRuntimeEnvPath(), 'utf8')) as {
     scheduleTickPort?: number;
   };
   if (!scheduleTickPort) throw new Error('Mock schedule tick listener did not start');
+  const tick = await request.post(`http://127.0.0.1:${scheduleTickPort}/tick`, {
+    timeout: 15_000,
+  });
+  expect(tick.status()).toBe(204);
+  await tick.dispose();
+}
+
+async function fireDueSchedule(request: APIRequestContext, scheduleId: string): Promise<string> {
   const due = new Date(Date.now() - 1_000);
   return withMongo(async (db) => {
     const changed = await db
       .collection('schedules')
       .updateOne({ id: scheduleId, enabled: true }, { $set: { nextRunAt: due } });
     expect(changed.modifiedCount).toBe(1);
-    const tick = await request.post(`http://127.0.0.1:${scheduleTickPort}/tick`, {
-      timeout: 15_000,
-    });
-    expect(tick.status()).toBe(204);
-    await tick.dispose();
+    await tickSchedules(request);
 
     // The real timer can claim the same occurrence just before this pass starts.
     let conversationId: string | undefined;
@@ -401,6 +412,159 @@ test.describe('scheduled chat execution', () => {
     // Exactly one run, and the occurrence was advanced to a future one rather than left due.
     expect(after?.runCount).toBe(1);
     expect(new Date(after!.nextRunAt!).getTime()).toBeGreaterThan(Date.now());
+  });
+
+  /**
+   * The run has a private stream, so the open page has nothing to attach to: it knows the planned
+   * time from its first active-jobs answer and reads the messages again once the run is over.
+   */
+  test('an open chat shows the answer a schedule writes into it @scenario:schedule-answers-open-chat', async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(120_000);
+    const admin = await loginAdmin(request);
+    let cleanup = async () => {};
+    try {
+      await rewriteRuntimeConfig(request, admin, (config) => ({
+        ...config,
+        interface: Object.assign({}, config.interface, {
+          schedules: { use: true, minIntervalMinutes: 1, fixed: true, fixedDispatch: true },
+        }),
+      }));
+      await page.goto('/c/new', { timeout: 15_000 });
+      const token = await getAccessToken(page);
+      const agent = await ensureAgent(page, token);
+      await page.goto(`/c/new?agent_id=${agent.id}`, { timeout: 15_000 });
+      const label = `open-chat-${Date.now()}`;
+      await sendMessageAndWaitForCompletion(page, replyPrompt(`${label}-first`));
+      await expect(page).toHaveURL(/\/c\/[a-f0-9-]{36}$/);
+      const schedule = await createSchedule(
+        page,
+        token,
+        scheduleBody(agent.id, {
+          prompt: replyPrompt(`${label}-second`),
+          target: 'fixed',
+          targetConversationId: new URL(page.url()).pathname.split('/').pop(),
+        }),
+      );
+      cleanup = () =>
+        requestJson(page, { path: `/api/schedules/${schedule.id}`, token, method: 'DELETE' });
+
+      const due = new Date(Date.now() + 12_000);
+      await withMongo((db) =>
+        db.collection('schedules').updateOne({ id: schedule.id }, { $set: { nextRunAt: due } }),
+      );
+      await page.reload();
+      const view = messagesView(page);
+      await expect(view.getByText(replyText(`${label}-first`))).toBeVisible();
+      const input = page.getByRole('textbox', { name: 'Message input' });
+      await input.fill('half a sentence');
+      expect(Date.now()).toBeLessThan(due.getTime());
+
+      let asked = 0;
+      page.on('request', (sent) => {
+        if (sent.url().includes('/api/agents/chat/active')) asked += 1;
+      });
+      await page.waitForTimeout(due.getTime() - Date.now() - 1_000);
+      expect(asked).toBe(0);
+
+      await tickSchedules(request);
+      await expect(view.getByText(replyText(`${label}-second`))).toBeVisible({ timeout: 45_000 });
+      await expect(input).toHaveValue('half a sentence');
+      await expect(input).toBeFocused();
+    } finally {
+      try {
+        await cleanup();
+      } finally {
+        await restoreRuntimeFilters(request, admin);
+      }
+    }
+  });
+
+  /**
+   * A run started in another tab is one the open chat cannot know of: without word from that
+   * tab the answer waits for the chat list to refresh.
+   */
+  test('an open chat shows a run started by hand in another tab @scenario:other-tab-run-answers-open-chat', async ({
+    page,
+    context,
+    request,
+  }) => {
+    test.setTimeout(90_000);
+    const admin = await loginAdmin(request);
+    let cleanup = async () => {};
+    try {
+      await rewriteRuntimeConfig(request, admin, (config) => ({
+        ...config,
+        interface: Object.assign({}, config.interface, {
+          schedules: { use: true, minIntervalMinutes: 1, fixed: true, fixedDispatch: true },
+        }),
+      }));
+      await page.goto('/c/new', { timeout: 15_000 });
+      const token = await getAccessToken(page);
+      const agent = await ensureAgent(page, token);
+      await page.goto(`/c/new?agent_id=${agent.id}`, { timeout: 15_000 });
+      const label = `other-tab-${Date.now()}`;
+      await sendMessageAndWaitForCompletion(page, replyPrompt(`${label}-first`));
+      await expect(page).toHaveURL(/\/c\/[a-f0-9-]{36}$/);
+      const chat = new URL(page.url()).pathname.split('/').pop()!;
+
+      /** A first reply still to be recorded as read would load the messages again by itself. */
+      await page.reload({ timeout: 15_000 });
+      await expect
+        .poll(
+          async () => {
+            const { lastSeenAt, lastResponseAt } = await requestJson<{
+              lastSeenAt?: string;
+              lastResponseAt?: string;
+            }>(page, { path: `/api/convos/${chat}`, token });
+            return lastSeenAt != null && lastResponseAt != null && lastSeenAt >= lastResponseAt;
+          },
+          { timeout: 30_000 },
+        )
+        .toBe(true);
+      const view = messagesView(page);
+      const input = page.getByRole('textbox', { name: 'Message input' });
+      await input.fill('half a sentence');
+
+      const schedule = await createSchedule(
+        page,
+        token,
+        scheduleBody(agent.id, {
+          prompt: replyPrompt(`${label}-second`),
+          target: 'fixed',
+          targetConversationId: chat,
+        }),
+      );
+      cleanup = () =>
+        requestJson(page, { path: `/api/schedules/${schedule.id}`, token, method: 'DELETE' });
+
+      const other = await context.newPage();
+      await other.goto('/c/new', { timeout: 15_000 });
+      const automations = await openAutomations(other);
+      await automations
+        .locator(`[data-automation-id="${schedule.id}"]`)
+        .getByRole('button', { name: /^More options/ })
+        .click();
+      await other.getByRole('menuitem', { name: 'Run now' }).click();
+      await expect
+        .poll(async () => (await readSchedule(page, token, schedule.id))?.lastRun?.status, {
+          timeout: 30_000,
+        })
+        .toBe('success');
+
+      await page.bringToFront();
+      await expect(view.getByText(replyText(`${label}-second`))).toBeVisible({ timeout: 15_000 });
+      await expect(input).toHaveValue('half a sentence');
+      await other.close();
+    } finally {
+      try {
+        await cleanup();
+      } finally {
+        await restoreRuntimeFilters(request, admin);
+      }
+    }
   });
 
   test('rejects an invalid timezone before persisting anything', async ({ page }) => {

@@ -5,6 +5,10 @@
 const fs = require('fs');
 const path = require('path');
 
+/* As `agent-host.js` does first of all: importing the app's packages reads the `.env` here. */
+const isHost = process.env.GOLDEN_ENTRY === 'agent-host';
+if (isHost) require('@librechat/api/credentials').reserveWebSecrets();
+
 const paths = require('../../api/config/paths');
 if (process.env.GOLDEN_CLIENT !== 'true') {
   paths.dist = path.join(process.env.GOLDEN_HOME, 'dist');
@@ -12,7 +16,8 @@ if (process.env.GOLDEN_CLIENT !== 'true') {
 /* Images are saved below `publicPath` and read from `imageOutput`, so the two move together. */
 const exhibit = path.join(process.env.GOLDEN_HOME, 'exhibit');
 /* A junction needs no special rights on Windows; other systems ignore the type. */
-fs.symlinkSync(path.join(paths.publicPath, 'exhibit'), exhibit, 'junction');
+if (!fs.existsSync(exhibit))
+  fs.symlinkSync(path.join(paths.publicPath, 'exhibit'), exhibit, 'junction');
 paths.publicPath = process.env.GOLDEN_HOME;
 paths.imageOutput = path.join(process.env.GOLDEN_HOME, 'images');
 paths.uploads = path.join(process.env.GOLDEN_HOME, 'uploads');
@@ -30,4 +35,39 @@ if (drainMs > 0) {
   };
 }
 
-require('../setup/start-server').startServer();
+/** Holds every run just before it starts, once the file is there, and counts them in it. */
+if (process.env.GOLDEN_HOLDS === 'true') {
+  const { GenerationJobManager } = require('@librechat/api');
+  const hold = path.join(process.env.GOLDEN_HOME, 'hold');
+  for (const name of ['beginProviderExecution', 'beginFencedChatProvider']) {
+    const start = GenerationJobManager[name].bind(GenerationJobManager);
+    GenerationJobManager[name] = async (...args) => {
+      if (!fs.existsSync(hold)) return start(...args);
+      fs.appendFileSync(hold, '.');
+      return new Promise(() => {});
+    };
+  }
+}
+
+/** What a server under load may do at any time: it lets go of the parts of a run that goes on. */
+if (process.env.GOLDEN_FORGETS === 'true') {
+  const { deref } = WeakRef.prototype;
+  WeakRef.prototype.deref = function () {
+    const held = deref.call(this);
+    /* The running answer itself, and the graph that wrote it. */
+    const isLost = Array.isArray(held) || typeof held?.getContentParts === 'function';
+    return isLost ? undefined : held;
+  };
+}
+
+if (isHost) {
+  require('./reads.cjs').noteMissing(path.join(process.cwd(), 'missing'));
+  require('./refusals.cjs').noteRefusals(path.join(process.cwd(), 'refused'));
+  require('../../api/server/agent-host');
+} else {
+  /* What the login of the process that executes runs may do, for `server.mts` to create it. */
+  const { createRunPrivileges } = require('@librechat/api');
+  const rights = JSON.stringify(createRunPrivileges('golden'));
+  fs.writeFileSync(path.join(process.env.GOLDEN_HOME, 'rights.json'), rights);
+  require('../setup/start-server').startServer();
+}
