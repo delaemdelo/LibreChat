@@ -2,6 +2,8 @@ const mongoose = require('mongoose');
 const { logger } = require('@librechat/data-schemas');
 const { resolveMCPAppsPolicy } = require('librechat-data-provider');
 const {
+  publishAppTools,
+  agentSigningKeys,
   registerShutdownTask,
   setMCPToolsChangedHandler,
   getDeploymentPluginMcpServers,
@@ -11,6 +13,7 @@ const {
   createMCPAppBindingCodec,
   createMCPPolicyResolver,
   reportStoredMCPTombstones,
+  startAuthorizationRetries,
 } = require('@librechat/api');
 const { syncStaticTools, mergeAppTools, getAppConfig, invalidateCachedTools } = require('./Config');
 const { startMCPAuthorizationFenceRetryWorker } = require('./MCPAuthorizationFenceRetry');
@@ -20,7 +23,7 @@ const {
   getNextAppToolsPublicationRevision,
   updateMCPServerTools,
 } = require('./Config/mcp');
-const { createMCPServersRegistry, createMCPManager } = require('~/config');
+const { createMCPManager, getMCPServersRegistry, createMCPServersRegistry } = require('~/config');
 const db = require('~/models');
 
 /**
@@ -88,8 +91,10 @@ function withPluginServers(configured) {
 
 /**
  * Initialize MCP servers
+ * @param {{ sealed?: boolean, programs?: import('@librechat/api').HostPrograms }} [options] `sealed` for a process that cannot open stored credentials,
+ *   `programs` for one whose `stdio` servers run elsewhere
  */
-async function initializeMCPs() {
+async function initializeMCPs({ sealed, programs } = {}) {
   const appConfig = await getAppConfig({ baseOnly: true });
   const mcpServers = withPluginServers(appConfig.mcpConfig);
 
@@ -109,6 +114,8 @@ async function initializeMCPs() {
         appConfig?.mcpAppSandbox?.maxActionPreviewChars,
         appConfig?.mcpAppSandbox?.operationLimits,
       ),
+      sealed,
+      programs?.start,
     );
   } catch (error) {
     logger.error('[MCP] Failed to initialize MCPServersRegistry:', error);
@@ -126,13 +133,15 @@ async function initializeMCPs() {
       catalogRecoveryMaxStateEntries: appConfig?.mcpSettings?.catalogRecovery?.maxStateEntries,
       catalogRecoveryMaxDetachedDiscoveries:
         appConfig?.mcpSettings?.catalogRecovery?.maxDetachedDiscoveries,
-      appBindingCodec: createMCPAppBindingCodec(process.env.JWT_SECRET),
+      appBindingCodec: createMCPAppBindingCodec(
+        ...agentSigningKeys(process.env, 'mcp-app-binding'),
+      ),
     });
-    startMCPAuthorizationFenceRetryWorker(invalidateCachedTools, {
-      intervalMs: appConfig?.mcpSettings?.catalogRecovery?.authorizationFenceRetryIntervalMs,
-      batchSize: appConfig?.mcpSettings?.catalogRecovery?.authorizationFenceRetryBatchSize,
-      attemptTimeoutMs: appConfig?.mcpSettings?.catalogRecovery?.authorizationFenceTimeoutMs,
-      idleCeilingMs: appConfig?.endpoints?.agents?.eventDriven?.idlePolling?.maxIntervalMs,
+    startAuthorizationRetries({
+      sealed,
+      config: appConfig,
+      start: startMCPAuthorizationFenceRetryWorker,
+      invalidate: invalidateCachedTools,
     });
     setMCPToolsChangedHandler(refreshChangedServerTools);
     setMCPToolsChangedGenerationHandler(getMCPToolsCacheGeneration);
@@ -143,12 +152,13 @@ async function initializeMCPs() {
     registerShutdownTask('MCP app connections', () => mcpManager.disconnectAppServers());
 
     if (mcpServers && Object.keys(mcpServers).length > 0) {
-      const mcpTools = (await mcpManager.getAppToolFunctions()) || {};
-      try {
-        await mergeAppTools(mcpTools, appConfig.availableTools || {});
-      } finally {
-        await mcpManager.connectAppServers();
-      }
+      const mcpTools = await publishAppTools({
+        programs,
+        servers: mcpServers,
+        manager: mcpManager,
+        registry: getMCPServersRegistry,
+        merge: (tools) => mergeAppTools(tools, appConfig.availableTools || {}),
+      });
       const serverCount = Object.keys(mcpServers).length;
       const toolCount = Object.keys(mcpTools).length;
       logger.info(
@@ -166,4 +176,5 @@ async function initializeMCPs() {
 }
 
 module.exports = initializeMCPs;
+module.exports.withPluginServers = withPluginServers;
 module.exports.refreshChangedServerTools = refreshChangedServerTools;
