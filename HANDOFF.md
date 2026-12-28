@@ -234,9 +234,20 @@ docker build \
 
 docker push gitea.delaemdelo.com/dd/librechat:<версия>.dd
 ```
-- Тег = `<версия из package.json>.dd` (0.8.9.dd, 0.9.0-rc1.dd, ...). Скользящие теги веток — пока не используем.
+- Тег = версия из package.json **буквально, с `v`**: `v0.9.0-rc1.dd` (НЕ `0.9.0-rc1.dd` — такой тег 2026-12-28 породил дубль в registry). Скользящие теги веток — пока не используем.
 - BUILD_COMMIT/BUILD_BRANCH/BUILD_DATE обязательны: видны в UI About и доказывают, что сборка наша (хэш есть только в форке).
 - Сборка ~15–20 мин чистая, ~2–3 мин с кэшем; фронтенд ест ~2 ГБ heap (лимит задан build-arg'ом).
+
+### Push форка — pre-push hook апстрима (проверено 2026-12-28)
+Хук `.husky/pre-push` гоняет статик-проверки перед push. Три нюанса:
+1. Нужен Node 22+ (скрипт `scripts/pre-push.mts`, type-stripping): системный Node 20 падает с `ERR_UNKNOWN_FILE_EXTENSION`. На agentbox: `export PATH=/opt/node24/bin:$PATH`.
+2. Нужна база для diff (в форке нет ветки dev): `LIBRECHAT_PRE_PUSH_BASE=upstream/dev`.
+3. После merge апстрима сначала `npm install && npm run build:packages`, иначе TS-проверка хука валится на новых пакетах (устаревший dist workspace-пакетов).
+
+Итоговая команда:
+```bash
+PATH=/opt/node24/bin:$PATH LIBRECHAT_PRE_PUSH_BASE=upstream/dev git push origin dd
+```
 
 ### Переключение ai.delaemdelo (вручную)
 ```bash
