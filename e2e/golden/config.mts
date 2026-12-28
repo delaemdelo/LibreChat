@@ -17,6 +17,14 @@ export const BLOCKED = 'BLOCKED';
 /** The same for a word that only memories are filtered for. */
 export const UNWANTED = 'UNWANTED';
 
+/** What a rule in `audit` reports, where a setup has one, and an address it finds. */
+export const REPORTED = {
+  rule: 'golden_address',
+  label: 'Golden address',
+  regex: '[a-z.]+@example\\.org',
+  address: 'ada.lovelace@example.org',
+} as const;
+
 /** The model spec and the agent it names, where a setup enforces model specs. */
 export const OFFERED = { spec: 'golden-offered', agent: 'agent_golden_offered' };
 
@@ -68,6 +76,19 @@ function createPrograms(log: string) {
   };
 }
 
+/** Rules that only report, for what a turn sends to the model. */
+function createReported() {
+  const { rule: id, label, regex } = REPORTED;
+  const customPatterns = [{ id, label, regex, category: 'email' }];
+  const pii = { action: 'audit', starterPatterns: [], customPatterns };
+  return { messages: { pii }, files: { pii }, toolArguments: { pii } };
+}
+
+/** A person's text reaches the model without the addresses in it. */
+const REDACTED = {
+  messages: { pii: { action: 'redact', starterPatterns: ['email_address'] } },
+} as const;
+
 /** MCP servers that a person signs in to. */
 const SIGNED_IN = new Set(['locked', 'renewed']);
 
@@ -88,6 +109,10 @@ export function createConfig(
     audited,
     limited,
     filtered,
+    reported,
+    redacted,
+    fixed,
+    slack,
     delegated,
     exhibits,
     signIn,
@@ -96,11 +121,15 @@ export function createConfig(
     code,
     hook,
     stable,
+    labelled,
+    timed,
     enforced,
     stored,
     holds,
     granted,
     rare,
+    bounded,
+    priced,
     programs,
   }: Setup,
   runHost?: { url: string; webUrl: string; tokenFile: string; ticketGraceMs: number },
@@ -133,7 +162,7 @@ export function createConfig(
     ...(urls.identity && { backgroundSignIn: { enabled: true, runs: ['apiKeys', 'automations'] } }),
     ...(audited && { audit: { toolDecisions: true } }),
     sessionHandoff: true,
-    ...(exhibits && {
+    ...((exhibits || bounded) && {
       exhibits: {
         enabled: true,
         origin: { url: 'http://artifacts.localhost' },
@@ -145,6 +174,7 @@ export function createConfig(
     /* And more in a minute than a person may. */
     ...(shown && { rateLimits: { fileUploads: { ipMax: 10_000, userMax: 10_000 } } }),
     ...(limited && { balance: { enabled: true, startBalance: 10_000_000 } }),
+    ...(bounded && { memory: { personalize: true } }),
     ...(filtered && {
       memory: { personalize: true },
       filters: {
@@ -162,18 +192,22 @@ export function createConfig(
         },
       },
     }),
+    ...(reported && { filters: createReported() }),
+    ...(redacted && { filters: REDACTED }),
     interface: {
       remoteAgents: { use: true, create: true },
       schedules: {
         use: true,
         minIntervalMinutes: 1,
         ...(granted && { mcpConsent: { enabled: true } }),
+        ...(fixed && { fixed: true, fixedDispatch: true }),
       },
       multiConvo: true,
       ...(granted && { agentEvents: { use: true, create: true } }),
       ...(rare && { usageStats: true }),
+      ...(priced && { contextCost: true }),
     },
-    ...(stored && {
+    ...((stored || bounded) && {
       actions: {
         allowedAddresses: [urls.provider, ...(urls.service ? [urls.service.issuer] : [])].map(
           (url) => new URL(url).host,
@@ -213,6 +247,14 @@ export function createConfig(
           client_id: 'golden',
         },
       },
+      /* Its person says on which host it is. */
+      ...(bounded && {
+        placed: {
+          ...server('placed'),
+          url: `http://{{GOLDEN_HOST}}:${new URL(urls.mcp).port}/placed`,
+          customUserVars: { GOLDEN_HOST: { title: 'Host', description: 'Where it is' } },
+        },
+      }),
       ...(stored && {
         valued: {
           ...server('valued', { 'X-Golden-Value': '{{GOLDEN_VALUE}}' }),
@@ -234,7 +276,8 @@ export function createConfig(
       agents: {
         ...(runHost && { host: runHost }),
         ...(holds && { redisGenerationLease: { startWithinMs: 75_000 } }),
-        ...(granted && { events: { enabled: true } }),
+        ...((granted || bounded) && { events: { enabled: true } }),
+        ...(slack && { channels: { enabled: true } }),
         capabilities: [
           'deferred_tools',
           'subagents',
@@ -247,15 +290,24 @@ export function createConfig(
           'ask_user_question',
           'run_in_background',
           'skills',
-          ...(filtered ? ['memory'] : []),
+          ...(labelled ? ['tool_intents'] : []),
+          ...(filtered || bounded ? ['memory'] : []),
           ...(code ? ['execute_code'] : []),
-          ...(rare ? ['agent_builder'] : []),
+          ...(rare || bounded ? ['agent_builder'] : []),
+          ...(bounded ? ['schedule'] : []),
         ],
         ...(rare && {
           builder: {
             create: { fields: ['name', 'provider', 'model'] },
             update: { fields: ['description'] },
           },
+        }),
+        ...(bounded && {
+          builder: {
+            create: { fields: ['name', 'provider', 'model'] },
+            update: { fields: ['description', 'instructions', 'tools'] },
+          },
+          sessionReads: true,
         }),
         fileSharing: { enabled: true },
         ...(urls.partner && {
@@ -268,6 +320,7 @@ export function createConfig(
           },
         }),
         ...(stable && { promptCache: { stableContext: true } }),
+        ...(timed && { promptMessageTimestamps: true }),
         ...(approvalSeconds && { checkpointer: { ttl: approvalSeconds } }),
         remoteApi: {
           background: { enabled: true },
@@ -282,7 +335,11 @@ export function createConfig(
         toolApproval: {
           enabled: !exhibits,
           mode: 'bypass',
-          ask: ['mcp:plain:guarded'],
+          ask: [
+            'mcp:plain:guarded',
+            ...(stored ? ['guardedStock_action_*'] : []),
+            ...(bounded ? ['create_agent', 'update_agent'] : []),
+          ],
           ...(rare && { agentModes: true, allow: ['create_agent', 'update_agent'] }),
           ...(hook && {
             hooks: [

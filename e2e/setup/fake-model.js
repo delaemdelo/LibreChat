@@ -216,6 +216,8 @@ const SUBAGENT_ACTIVITY_MARKER = 'E2E_SUBAGENT_ACTIVITY:';
 const SUBAGENT_ACTIVITY_CHILD_MARKER = 'E2E_SUBAGENT_ACTIVITY_CHILD:';
 const RUN_FILES_MARKER = 'E2E_RUN_FILES:';
 const RUN_FILES_CHILD_MARKER = 'E2E_RUN_FILES_CHILD:';
+const SUBAGENT_CODE_MARKER = 'E2E_SUBAGENT_CODE:';
+const SUBAGENT_CODE_CHILD_MARKER = 'E2E_SUBAGENT_CODE_CHILD:';
 const RUN_FILES_FOLLOWUP_MARKER = 'E2E_RUN_FILES_FOLLOWUP:';
 const RUN_FILE_VERSIONS_MARKER = 'E2E_RUN_FILE_VERSIONS:';
 const RUN_FILE_VERSIONS_CHILD_MARKER = 'E2E_RUN_FILE_VERSIONS_CHILD:';
@@ -2848,6 +2850,7 @@ function runFilesResponses(text) {
             command: `printf 'source,count\\npdf,1\\n' > /mnt/data/${outputName}\n# E2E_RUN_FILE_ARTIFACT:${label}`,
           });
         }
+        if (code.status === 'error') return failure('child code was refused', code);
         const catalog = resultFor(messages, 'artifacts');
         if (!catalog) return call('artifacts', 'list_run_files');
         const artifact = findRunFile(parseRunFileResult(catalog), outputName);
@@ -2873,6 +2876,46 @@ function runFilesResponses(text) {
       const file = findRunFile(parseRunFileResult(catalog), outputName);
       if (file?.id !== fileId) return failure('parent cannot see the published reference', catalog);
       return { response: `E2E run files complete ${label} file=${fileId}` };
+    },
+  };
+}
+
+/** A subagent that reads one file from its own sandbox. The code service records which files
+ *  that call received, which is what the spec checks. */
+function subagentCodeResponses(text) {
+  const marker = getMarkerValue(text, SUBAGENT_CODE_MARKER);
+  if (!marker) {
+    return null;
+  }
+  const [childId, label, filename] = marker.split(':');
+  const childPrompt = `${SUBAGENT_CODE_CHILD_MARKER}${label}`;
+  const call = (phase, name, args) => ({
+    response: '',
+    toolCalls: [{ id: `call_e2e_subagent_code_${label}_${phase}`, name, args, type: 'tool_call' }],
+  });
+  const answered = (messages, phase) =>
+    findLastToolMessage(messages, `call_e2e_subagent_code_${label}_${phase}`);
+
+  return {
+    responses: [''],
+    overrideSubagentModel: true,
+    resolveInvocation: (messages) => {
+      const isChild = messages.some(
+        (message) =>
+          ['human', 'user'].includes(messageType(message)) &&
+          getContentText(message.content).includes(childPrompt),
+      );
+      if (isChild) {
+        const command = `cat /mnt/data/${filename}\n# ${childPrompt}`;
+        if (!answered(messages, 'read')) return call('read', 'bash_tool', { command });
+        /* A second call: the files have to stay in the session, not only reach the first. */
+        return answered(messages, 'again')
+          ? { response: 'E2E subagent code read done' }
+          : call('again', 'bash_tool', { command: `${command}:again` });
+      }
+      return answered(messages, 'delegate')
+        ? { response: `E2E subagent code complete ${label}` }
+        : call('delegate', 'subagent', { description: childPrompt, subagent_type: childId });
     },
   };
 }
@@ -4592,6 +4635,9 @@ function resolveResponses({ graph, messages, text, toolNames, conversationId }) 
   if (runFileVersions) {
     return runFileVersions;
   }
+
+  const subagentCode = subagentCodeResponses(text);
+  if (subagentCode) return subagentCode;
 
   const runFiles = runFilesResponses(text);
   if (runFiles) {

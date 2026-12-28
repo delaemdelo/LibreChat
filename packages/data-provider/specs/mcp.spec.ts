@@ -1030,6 +1030,8 @@ describe('MCP_USER_INPUT_FIELDS', () => {
     expect(MCP_USER_INPUT_FIELDS.has('oauthToolCatalog')).toBe(false);
     expect(MCP_USER_INPUT_FIELDS.has('toolFilter')).toBe(false);
     expect(MCP_USER_INPUT_FIELDS.has('omitEmptyOptionalArgs')).toBe(false);
+    expect(MCP_USER_INPUT_FIELDS.has('maxTimeout')).toBe(false);
+    expect(MCP_USER_INPUT_FIELDS.has('protocol')).toBe(false);
 
     // Stdio is intentionally excluded from MCPServerUserInputSchema (security
     // posture), so its transport-only fields should not be in the set either.
@@ -1189,6 +1191,38 @@ describe('toolFilter', () => {
       toolFilter: { include: ['search'] },
     });
     expect(parsed).not.toHaveProperty('toolFilter');
+  });
+});
+
+describe('maxTimeout', () => {
+  const server = { type: 'streamable-http', url: 'https://mcp-server.com/http' };
+
+  it('accepts up to a day', () => {
+    expect(MCPOptionsSchema.parse(server).maxTimeout).toBeUndefined();
+    expect(MCPOptionsSchema.parse({ ...server, maxTimeout: 86_400_000 }).maxTimeout).toBe(
+      86_400_000,
+    );
+  });
+
+  it.each([0, -1, 1.5, 86_400_001, '600000'])('rejects %p', (maxTimeout) => {
+    expect(MCPOptionsSchema.safeParse({ ...server, maxTimeout }).success).toBe(false);
+  });
+});
+
+describe('protocol', () => {
+  const server = { type: 'streamable-http', url: 'https://mcp-server.com/http' };
+
+  it('is unset unless an operator chooses', () => {
+    expect(MCPOptionsSchema.parse(server).protocol).toBeUndefined();
+  });
+
+  it.each(['legacy', 'auto'])('accepts %p', (protocol) => {
+    expect(MCPOptionsSchema.parse({ ...server, protocol }).protocol).toBe(protocol);
+    expect(MCPOptionsSchema.parse({ command: 'node', args: [], protocol }).protocol).toBe(protocol);
+  });
+
+  it.each(['', 'modern', '2026-07-28', true])('rejects %p', (protocol) => {
+    expect(MCPOptionsSchema.safeParse({ ...server, protocol }).success).toBe(false);
   });
 });
 

@@ -5,6 +5,7 @@ import React from 'react';
 import { getDefaultStore } from 'jotai';
 import { RecoilRoot, useRecoilValue } from 'recoil';
 import { Route, Routes, Navigate, MemoryRouter } from 'react-router-dom';
+import { areaDraftsAtom, EMPTY_AREA_DRAFT } from '@librechat/chat/react';
 import { render, act, screen, fireEvent, waitFor } from '@testing-library/react';
 import { useQuery, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
@@ -585,10 +586,11 @@ describe('AuthContextProvider — logout onSuccess/onError handling', () => {
           new CustomEvent('authRedirectStarted', { detail: { inDocument: false } }),
         ),
     ],
-  ])('drops unsaved artifact text and unsent marks on %s', (_case, end) => {
+  ])('drops unsaved artifact text, markup, and image marks on %s', (_case, end) => {
     const session = getDefaultStore();
     session.set(draftsAtom, { 'account/one': { from: 1, base: 1, files: {} } });
     session.set(bookAtom, emptyBook('account/one:1', { width: 800, height: 600 }));
+    session.set(areaDraftsAtom, { 'file-1': { ...EMPTY_AREA_DRAFT, text: 'a red door' } });
     renderProvider();
 
     act(() => {
@@ -597,6 +599,7 @@ describe('AuthContextProvider — logout onSuccess/onError handling', () => {
 
     expect(session.get(draftsAtom)).toEqual({});
     expect(session.get(bookAtom)).toBeNull();
+    expect(session.get(areaDraftsAtom)).toEqual({});
   });
 
   it('clears MCP connection results and pending OAuth at logout', () => {
@@ -1781,18 +1784,32 @@ describe('AuthContextProvider: role request priority', () => {
 });
 
 /** Makes every `localStorage` access throw, as a browser that blocks site data does. */
-const blockStorage = (): (() => void) => {
+const blockStorage = (): { restore: () => void; deny: jest.Mock<never, []> } => {
   const descriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+  const deny = jest.fn((): never => {
+    throw new Error('SecurityError');
+  });
+  const blocked: Storage = {
+    get length(): number {
+      return deny();
+    },
+    key: deny,
+    getItem: deny,
+    setItem: deny,
+    removeItem: deny,
+    clear: deny,
+  };
   Object.defineProperty(window, 'localStorage', {
     configurable: true,
-    get: () => {
-      throw new Error('SecurityError');
-    },
+    value: blocked,
   });
-  return () => {
-    if (descriptor) {
-      Object.defineProperty(window, 'localStorage', descriptor);
-    }
+  return {
+    deny,
+    restore: () => {
+      if (descriptor) {
+        Object.defineProperty(window, 'localStorage', descriptor);
+      }
+    },
   };
 };
 
@@ -1971,10 +1988,11 @@ describe('AuthContextProvider: logout that did not reach the server', () => {
 
   it('refreshes as before when storage is blocked', () => {
     markLogoutPending();
-    const restore = blockStorage();
+    const { restore, deny } = blockStorage();
     try {
       renderProviderLive();
 
+      expect(deny).toHaveBeenCalled();
       expect(logoutRequest).not.toHaveBeenCalled();
       expect(mockRefreshMutate).toHaveBeenCalledTimes(1);
     } finally {

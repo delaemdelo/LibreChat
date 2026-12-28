@@ -76,6 +76,7 @@ import type { CodeExecutionContext } from './execution';
 import type { TextContentFragment } from '~/protection';
 import type { AuthoredSkillBinding } from './authored';
 import type { RunFileSession } from './files/session';
+import type { ToolProgressEmitter } from './progress';
 import type { SkillCallRecord } from './aggregation';
 import type { CodeApiUploadRegistry } from '~/utils';
 import type { TurnUsage } from '~/insights/record';
@@ -136,6 +137,16 @@ import {
   WORKSPACE_WRITE_MAX_BYTES,
 } from '~/code/workspace';
 import {
+  SKILL_MD,
+  MAX_AUTHORING_BYTES,
+  resolveSkillMdWrite,
+  splitSkillFrontmatter,
+  keepStoredFrontmatter,
+  validateSkillMdLimits,
+  parseSkillReadPath,
+  parseSkillAuthoringPath,
+} from '~/skills/markdown';
+import {
   noteSkillUsed,
   shouldGuideSkill,
   automaticCapSince,
@@ -145,15 +156,6 @@ import {
   logSkillLearningApplied,
   markAutomaticWriteApplied,
 } from '~/skills/learning';
-import {
-  SKILL_MD,
-  MAX_AUTHORING_BYTES,
-  resolveSkillMdWrite,
-  splitSkillFrontmatter,
-  keepStoredFrontmatter,
-  validateSkillMdLimits,
-  parseSkillAuthoringPath,
-} from '~/skills/markdown';
 import {
   createCodeApiRateLimitBudget,
   isAbortError,
@@ -195,6 +197,7 @@ import {
   storesSkillReferences,
   selectCodeEnvSkillFiles,
 } from '~/skills/codeEnv';
+import { FilesUnavailableError, getProvisionedCodeFileNotice } from '~/files/provision/callback';
 import { editConflictExcerptText, formatEditConflict, parseEditConflict } from '~/code/edits';
 import { skillEditTitle, withSkillRevision, storeSkillSuggestion } from '~/skills/revisions';
 import { runWithDetachedTelemetry, withDetachedTelemetry } from '~/protection/detached';
@@ -203,7 +206,6 @@ import { explainWorkspacePathRejection, toWorkspaceRelativePath } from '~/code/p
 import { CODE_FILE_CONTEXT_ROOTS, getCodeFileLocation } from '~/files/code/priming';
 import { resolveCallerCapabilityProjectionSnapshot } from './callerCapabilities';
 import { SteerToolInterrupt, interruptedToolResult } from './steering/tools';
-import { getProvisionedCodeFileNotice } from '~/files/provision/callback';
 import { BACKGROUND_TOOL_INVOCATION_CONFIG_KEY } from './invocation';
 import { bindCalculatorLoader } from '~/protection/calculator';
 import { mergeCodeFilesIntoContext } from './codeFilesSession';
@@ -220,8 +222,10 @@ import { observeToolExecution } from '~/telemetry/tools';
 import { MCP_TOOL_NOT_SELECTED } from '~/mcp/selection';
 import { applyHostTextEdits } from './files/processing';
 import { deleteSkillWithRetry } from '~/skills/cleanup';
+import { createToolProgressReporter } from './progress';
 import { checkBackgroundTask } from './backgroundWait';
 import { resolveDownloadPath } from '~/storage/path';
+import { isMCPTool } from '~/tools/classification';
 import { getShutdownSignal } from '~/app/shutdown';
 import { TOOL_NOT_SELECTED } from '~/tools/scope';
 import { HostEditError } from './files/matching';
@@ -467,6 +471,8 @@ export interface ToolExecuteOptions {
    * instrumentation.
    */
   emitPtcProgress?: (event: PtcToolCallEvent) => void;
+  /** Sends what a running tool says about how far it is. Unset where nobody can show it. */
+  emitToolProgress?: ToolProgressEmitter;
   /**
    * Loads a skill by name with ACL constraint (returns full body for injection).
    *
@@ -1363,6 +1369,19 @@ function errorResult(tc: ToolCallRequest, errorMessage: string): ToolExecuteResu
     content: '',
     errorMessage,
   };
+}
+
+/** The file tools that the host answers itself when their path is a stored skill file. */
+const SKILL_FILE_TOOLS = new Set<string>([
+  Constants.READ_FILE,
+  CREATE_FILE_TOOL_NAME,
+  EDIT_FILE_TOOL_NAME,
+]);
+
+/** A file tool pointed at stored skill files, which the host answers without the sandbox. */
+function readsSkillFile(tc: ToolCallRequest): boolean {
+  const { path } = tc.args as { path?: unknown };
+  return typeof path === 'string' && isSkillFilePath(path);
 }
 
 function modelBoundContentFilterErrorMessage(
@@ -4924,7 +4943,7 @@ async function handleReadFileCall(
   let relativePath: string;
   const explicitSkillNamespace = args.path.startsWith(SKILL_FILE_PREFIX);
   if (explicitSkillNamespace) {
-    const parsed = parseSkillAuthoringPath(args.path);
+    const parsed = parseSkillReadPath(args.path);
     if (typeof parsed === 'string') {
       return {
         toolCallId: tc.id,
@@ -5928,6 +5947,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
     backgroundToolCompletion,
     emitAttachment,
     emitPtcProgress,
+    emitToolProgress,
     subagentTasks,
     runFiles,
     ordinaryToolCancellation = false,
@@ -6055,9 +6075,30 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                 toolNames.some(isFileResourceToolName) ? 'refresh' : 'snapshot',
               );
             }
-            const provisionedCodeFiles = provisionFiles
-              ? await provisionFiles(toolNames, agentId, runSignal, executionContext)
-              : undefined;
+            /** Calls whose files did not arrive, with what the model is told instead. */
+            const unavailableFileNotes = new Map<ToolCallRequest, string>();
+            let provisionedCodeFiles: CodeEnvFile[] | void = undefined;
+            try {
+              provisionedCodeFiles = await provisionFiles?.(
+                toolNames,
+                agentId,
+                runSignal,
+                executionContext,
+              );
+            } catch (error) {
+              if (!(error instanceof FilesUnavailableError)) {
+                throw error;
+              }
+              runSignal?.throwIfAborted();
+              provisionedCodeFiles = error.files;
+              for (const tc of allowedToolCalls) {
+                const note = readsSkillFile(tc) ? undefined : error.noteFor(tc.name);
+                if (note != null) {
+                  unavailableFileNotes.set(tc, note);
+                }
+              }
+              allowedToolCalls = allowedToolCalls.filter((tc) => !unavailableFileNotes.has(tc));
+            }
             const codeProvisionNotice = getProvisionedCodeFileNotice(provisionedCodeFiles);
             const withCodeProvisionNotice = (
               tc: ToolCallRequest,
@@ -6106,6 +6147,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
               mcpSignIns,
               mcpRefused,
               refused,
+              unavailable,
               configurable: toolConfigurable,
             } = await loadTools(
               toolNames,
@@ -6128,6 +6170,16 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
               logger.warn(
                 `[ON_TOOL_EXECUTE] Tools not given to agent ${agentId ?? 'unknown'} (${TOOL_NOT_SELECTED}): ${[...refused].map((name) => `"${name}"`).join(', ')}`,
               );
+            }
+            if (unavailable != null) {
+              allowedToolCalls = allowedToolCalls.filter((tc) => {
+                const message = unavailable.get(tc.name);
+                if (message == null || (SKILL_FILE_TOOLS.has(tc.name) && readsSkillFile(tc))) {
+                  return true;
+                }
+                preloadedNameBlocks.set(tc, errorResult(tc, message));
+                return false;
+              });
             }
             const toolMap = new Map(loadedTools.map((t) => [t.name, t]));
             calls.know([...toolMap.keys(), ...(mcpSignIns?.keys() ?? []), ...HOST_FILE_TOOLS]);
@@ -7402,6 +7454,17 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                 if (filteredName != null) {
                   return reportResult(filteredName);
                 }
+                const unavailableFileNote = unavailableFileNotes.get(tc);
+                if (unavailableFileNote != null) {
+                  const unavailable = errorResult(tc, unavailableFileNote);
+                  return reportResult(
+                    filteredToolOutputResult(
+                      tc,
+                      mergedConfigurable?.req as ServerRequest | undefined,
+                      { errorMessage: unavailable.errorMessage },
+                    ) ?? unavailable,
+                  );
+                }
                 if (backgroundControlEnabled && tc.name === CHECK_BACKGROUND_TASK_NAME) {
                   const req = mergedConfigurable?.req as ServerRequest | undefined;
                   const filteredArguments = filteredToolArgumentsResult(tc, req, tc.args);
@@ -8174,6 +8237,24 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       return filtered;
                     }
                     calls.start(tc.id);
+                    const progress =
+                      emitToolProgress && isMCPTool(tool)
+                        ? createToolProgressReporter({
+                            toolCallId: tc.id,
+                            runId: (metadata as Record<string, unknown>)?.run_id as
+                              | string
+                              | undefined,
+                            mayShow: (message) =>
+                              filteredToolOutputResult(
+                                tc,
+                                mergedConfigurable?.req as ServerRequest | undefined,
+                                { content: message },
+                              ) == null,
+                            emit: emitToolProgress,
+                          })
+                        : undefined;
+                    /** Other tools may send this object to the browser, so they get no function. */
+                    if (progress) toolCallConfig.onProgress = progress.report;
                     const result = await observeToolExecution(
                       toolTelemetryIdentity(tc, 'foreground'),
                       () =>
@@ -8190,7 +8271,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                           ...(runSignal != null && { signal: runSignal }),
                         } as Record<string, unknown>),
                       { signal: runSignal },
-                    );
+                    ).finally(() => progress?.stop());
 
                     if (runSignal?.reason instanceof SteerToolInterrupt) {
                       return interruptedToolResult(tc.id);

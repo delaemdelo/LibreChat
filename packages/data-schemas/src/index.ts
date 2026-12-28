@@ -14,6 +14,7 @@ export * from './roles/changes';
 export { createModels } from './models';
 export { isArtifactCursor } from './methods/exhibit/read';
 export { deriveUsageKey } from './methods/usage';
+export { getSettledSearchUploads } from './methods/fileStorage';
 export { hasLiveEmbed, isSafeArtifactPath, NO_ARTIFACT_CALLS } from './methods/exhibit/manifest';
 export { ARTIFACT_TITLE_MAX_LENGTH, ARTIFACT_BUNDLE_ENTRY } from './schema/exhibit';
 export {
@@ -230,6 +231,7 @@ export {
   SUBAGENT_TRANSCRIPT_SOURCE_BYTE_LIMIT,
   RoleConflictError,
   RoleDeletionError,
+  UserNotDeletedError,
   REFRESH_TOKEN_ROTATED,
   DEFAULT_REFRESH_TOKEN_EXPIRY,
   DEFAULT_SESSION_EXPIRY,
@@ -245,6 +247,7 @@ export {
   validateSkillName,
   validateSkillBody,
   validateRelativePath,
+  PACKAGE_PATH_CHARS,
   inferSkillFileCategory,
   filterExistingSkillIds,
   validateSkillFrontmatter,
@@ -342,13 +345,14 @@ export { GENESIS_HASH, PLATFORM_CHAIN_KEY } from './schema/auditLog';
 export type { AgentChannelRecord } from './models/channel';
 export {
   DETACHED_LOG,
+  FINDING_LOG,
   getProtectedTelemetryScope,
   withProtectedTelemetryScope,
 } from './config/protectedLogs';
 export type { DetachedLogSource } from './config/protectedLogs';
 export { default as logger, baseLogFormat } from './config/winston';
 export { default as meiliLogger } from './config/meiliLogger';
-export { jsonTruncateFormat, redactMessage } from './config/parsers';
+export { jsonTruncateFormat, redactKeys, redactMessage } from './config/parsers';
 export {
   tenantStorage,
   getTenantId,

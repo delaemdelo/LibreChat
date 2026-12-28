@@ -318,7 +318,25 @@ const BaseOptionsSchema = z.object({
    */
   startup: z.boolean().optional(),
   iconPath: z.string().optional(),
+  /**
+   * Which revisions of the MCP protocol are used with a `streamable-http` or `stdio` server.
+   * - legacy (default): those before 2026-07-28
+   * - auto: the server is asked first. 2026-07-28 if it speaks that, otherwise as with `legacy`.
+   *   A `stdio` program may be started twice for the question.
+   */
+  protocol: z.enum(['legacy', 'auto']).optional(),
+  /** How long (ms) a request waits for an answer. A progress report starts it again. Default: 60_000. */
   timeout: z.number().int().nonnegative().optional(),
+  /**
+   * How long (ms) one tool call may take in total while the server keeps reporting progress.
+   * A value below `timeout` counts as `timeout`. Default: 600_000 (10 min).
+   */
+  maxTimeout: z
+    .number()
+    .int()
+    .positive()
+    .max(24 * 60 * 60_000)
+    .optional(),
   /** Timeout (ms) for the long-lived SSE GET stream body before undici aborts it. Default: 300_000 (5 min). */
   sseReadTimeout: z.number().int().positive().optional(),
   initTimeout: z.number().int().nonnegative().optional(),
@@ -690,7 +708,9 @@ export type MCPOptions = z.infer<typeof MCPOptionsSchema>;
 const omitServerManagedFields = <T extends z.ZodObject<z.ZodRawShape>>(schema: T) =>
   schema.omit({
     startup: true,
+    protocol: true,
     timeout: true,
+    maxTimeout: true,
     sseReadTimeout: true,
     initTimeout: true,
     oauthRefreshWaitTimeout: true,

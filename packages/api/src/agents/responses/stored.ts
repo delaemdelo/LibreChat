@@ -14,7 +14,9 @@ import { createResponseAccountingCollector } from './accounting';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { restoreTextCitations } from './annotations';
 import { selectStoredResponse } from './persistence';
+import { restoreReportedSettings } from './settings';
 import { getLimitedKeyId } from '~/apiKeys/chats';
+import { isSkillPrimeCall } from '../skills';
 
 const count = z.number().int().nonnegative().safe();
 const totals = z.object({ input_tokens: count, output_tokens: count, total_tokens: count });
@@ -77,6 +79,7 @@ function readTools(json?: string) {
 }
 const receiptSchema = z.object({
   toolsJson: z.string().optional().catch(undefined),
+  settings: z.unknown().optional(),
   status: z
     .enum(['queued', 'in_progress', 'completed', 'failed', 'incomplete', 'cancelled'])
     .optional(),
@@ -194,7 +197,7 @@ function output(message: SavedMessage, pending: ReadonlySet<string>): OutputItem
     const parsed = toolPart.safeParse(part);
     if (!parsed.success) continue;
     const call = parsed.data.tool_call;
-    if (typeof call.name !== 'string') continue;
+    if (typeof call.name !== 'string' || isSkillPrimeCall(call.id)) continue;
     if (call.output == null && !pending.has(call.id)) continue;
     items.push({
       type: 'function_call',
@@ -383,7 +386,10 @@ export function createStoredForegroundResponseReader(
         },
         message.messageId,
       );
-      if (receipt.success) context.tools = readTools(receipt.data.toolsJson);
+      if (receipt.success) {
+        context.tools = readTools(receipt.data.toolsJson);
+        context.settings = restoreReportedSettings(receipt.data.settings);
+      }
       context.stored = true;
       const response: Response = buildAggregatedResponse(context, createResponseAggregator());
       response.output = restoreOutputIdentity(

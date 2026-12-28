@@ -23,8 +23,8 @@ import type { RemoteFailureAgent } from '../failures/remote';
 import type { ResponsesRunEnvelope } from '../envelope';
 import type { OpenAIRunContextParams } from './prompt';
 import type { SubagentBuffers } from '../aggregation';
+import type { RemoteRun, RemoteRunStep } from './run';
 import type { Response } from '../responses/types';
-import type { RemoteRunStep } from './run';
 import {
   inspectContent,
   extractSkillContent,
@@ -58,24 +58,28 @@ import {
   responseRatings,
   responseSummary,
   responseSubagents,
+  responseSignatures,
+  responseUsageRecord,
   responseContextMeta,
 } from '../responses/types';
-import {
-  UNTITLED_RESPONSE,
-  bindStoredClientResults,
-  loadForegroundResponseHistory,
-} from '../responses/foreground';
 import {
   createRemoteRun,
   createRemoteRater,
   createRemoteToolOptions,
   createRemoteUsageSettlement,
+  createRemoteMeter,
 } from './run';
 import {
+  buildResponse,
   emitResponseCreated,
   createResponseTracker,
   emitResponseInProgress,
 } from '../responses/handlers';
+import {
+  UNTITLED_RESPONSE,
+  bindStoredClientResults,
+  loadForegroundResponseHistory,
+} from '../responses/foreground';
 import {
   assertModelBoundContent,
   hasModelBoundContentProtection,
@@ -85,6 +89,7 @@ import {
   handleResponseReasoningFailure,
 } from '../responses/prompt';
 import { buildInitialToolSessions, collectCodeExecutionProfileRoutes } from '../codeFilesSession';
+import { injectSkillPrimes, extractManualSkills, buildSkillPrimeContentParts } from '../skills';
 import { DEFAULT_RESPONSE_SETTINGS, readResponseSettings } from '../responses/settings';
 import { isFunctionTool, createClientToolHandoff } from '../responses/clientTools';
 import { createToolExecuteHandler, createOwnedToolEndHandler } from '../handlers';
@@ -98,8 +103,6 @@ import { resolveA2ARequestTurn, toA2ARequestMessages } from '../a2a';
 import { createRemoteExecutionContext } from '../authority/context';
 import { formatResponseMessages } from '../responses/continuation';
 import { buildResponseInputChain } from '../responses/persistence';
-import { stripActivityLabelParts } from '../activityLabels/wiring';
-import { injectSkillPrimes, extractManualSkills } from '../skills';
 import { collectModelBoundAgentFiles } from '../hitl/inspection';
 import { reportLocatorTraversalFailure } from '~/app/metrics';
 import { createRemoteRunFailure } from '../failures/remote';
@@ -116,6 +119,7 @@ import { getTransactionsConfig } from '~/app/config';
 import { answersWithConfiguredModel } from '../sdk';
 import { collectTurnSkills } from '../skillFiles';
 import { admitRemoteAgentRun } from './admission';
+import { withArticle } from '~/protection/label';
 import { applyContextToAgent } from '../context';
 import { setUpRemoteAgentRun } from './setup';
 import { getModelEndUsage } from '../usage';
@@ -152,7 +156,6 @@ export interface RemoteResponseHelpers {
   buildAggregatedResponse: typeof buildAggregatedResponse;
   createClientToolHandoff: typeof createClientToolHandoff;
   createRemoteToolOptions: typeof createRemoteToolOptions;
-  stripActivityLabelParts: typeof stripActivityLabelParts;
   buildInitialToolSessions: typeof buildInitialToolSessions;
   createResponseAggregator: typeof createResponseAggregator;
   createToolExecuteHandler: typeof createToolExecuteHandler;
@@ -282,7 +285,7 @@ function refuseSubmittedContent(
     return {
       status: 400,
       message: isLegacyFilter
-        ? `Message contains a ${contentFinding.label}. Remove it and try again.`
+        ? `Message contains ${withArticle(contentFinding.label)}. Remove it and try again.`
         : blockResponse.message,
       code: isLegacyFilter ? 'message_filter_pii_block' : blockResponse.error,
     };
@@ -346,7 +349,6 @@ export async function runRemoteResponse(
     buildAggregatedResponse,
     createClientToolHandoff,
     createRemoteToolOptions,
-    stripActivityLabelParts,
     buildInitialToolSessions,
     createResponseAggregator,
     createToolExecuteHandler,
@@ -438,8 +440,9 @@ export async function runRemoteResponse(
   let artifactWritesCovered = false;
   let sdkFiles: RemoteSdkFileTurn | undefined;
   let runFileTurn: RemoteRunFileTurn | undefined;
+  let isSpent: RemoteRun['isSpent'] | undefined;
   /** Set once the caller's stream is open. From then on a failure is told there. */
-  let failStream: Parameters<RemoteResponsesOutput['executionError']>[2];
+  let failStream: Parameters<RemoteResponsesOutput['executionError']>[3];
   const waitForArtifacts = () =>
     waitForAgentExecutionWrites(artifactPromises).catch((error) => {
       logger.warn(`${LOG_PREFIX} Error processing artifacts:`, helpers.getSafeErrorMetadata(error));
@@ -476,6 +479,7 @@ export async function runRemoteResponse(
         return output.executionError(
           error,
           failure.describe(error, failureAgents, hasVideo),
+          isSpent?.() === true,
           failStream,
         );
       }),
@@ -704,6 +708,14 @@ export async function runRemoteResponse(
           skills: primedSkills.skills,
           input: request.input,
           instructions: request.instructions,
+          ...(keepsConversation && {
+            clock: {
+              config: appConfig,
+              turnStartedAt: runtime.turnStartedAt,
+              conversationCreatedAt: runtime.conversationCreatedAt,
+              body: runtime.requestBody,
+            },
+          }),
           chain: inputChain.messages,
           store: request.store,
           background,
@@ -713,20 +725,23 @@ export async function runRemoteResponse(
           logger,
         },
         {
-          files: services.files({
-            signal: execution.signal,
-            principal,
+          files: {
+            ...services.files({
+              signal: execution.signal,
+              principal,
+              primaryConfig,
+              recipients: runAgents,
+              getOwnedFiles: runFileTurn?.getOwnedFiles ?? deps.db.getOwnedFiles,
+              getStrategyFunctions: deps.getStrategyFunctions,
+              getFileCipher: () => createPrivateTextCipher(deps.getTextKey() ?? ''),
+              selectSdkFiles: sdkFiles?.selectFiles,
+              selectRunFiles: runFileTurn?.selectFiles,
+            }),
             primaryConfig,
-            recipients: runAgents,
-            getOwnedFiles: runFileTurn?.getOwnedFiles ?? deps.db.getOwnedFiles,
-            getStrategyFunctions: deps.getStrategyFunctions,
-            getFileCipher: () => createPrivateTextCipher(deps.getTextKey() ?? ''),
-            selectSdkFiles: sdkFiles?.selectFiles,
-            selectRunFiles: runFileTurn?.selectFiles,
-          }),
+            getOwnedFileContents: deps.db.getOwnedFileContents,
+          },
           buildRunToolSet: helpers.buildRunToolSet,
           formatResponseMessages,
-          stripActivityLabelParts: helpers.stripActivityLabelParts,
           stripUnusableSummaryParts: helpers.stripUnusableSummaryParts,
           injectSkillPrimes: helpers.injectSkillPrimes,
           collectModelBoundAgentFiles,
@@ -740,6 +755,7 @@ export async function runRemoteResponse(
         formattedMessages,
         initialSummary,
         indexTokenCountMap,
+        compactionSemanticIndex,
         modelBoundFiles,
         storedMessages,
         inputChainMessages,
@@ -756,6 +772,7 @@ export async function runRemoteResponse(
       });
 
       const aggregator = isStreaming ? null : helpers.createResponseAggregator();
+      const tracker = helpers.createResponseTracker();
       responseRuntime.seedAggregator(aggregator);
 
       const turnInput = {
@@ -768,6 +785,11 @@ export async function runRemoteResponse(
         codeEnvironmentDecision,
         messages: inputChainMessages,
         parentMessageId,
+        ...(primaryConfig.manualSkillPrimes?.length && {
+          skillCards: buildSkillPrimeContentParts(primaryConfig.manualSkillPrimes, {
+            runId: responseId,
+          }),
+        }),
         fileWrites: artifactPromises,
       };
       const resolveTitle = (candidate: string) =>
@@ -804,6 +826,15 @@ export async function runRemoteResponse(
           ...turnInput,
           clientToolNames: clientTools.clientToolNames,
           mcpServerNames: aggregator?.mcpServerNames,
+          written: () => {
+            const usage = (aggregator ?? tracker).readUsage?.();
+            return {
+              ...(aggregator
+                ? helpers.buildAggregatedResponse(context, aggregator)
+                : buildResponse(context, tracker)),
+              ...(usage && { [responseUsageRecord]: usage }),
+            };
+          },
         },
         {
           ...turnStorage,
@@ -813,6 +844,7 @@ export async function runRemoteResponse(
       );
 
       const collectedUsage: UsageMetadata[] = [];
+      const meter = createRemoteMeter(request, setup, services, deps);
       const snapshotAccounting = createResponseAccountingSnapshot({
         collectedUsage,
         emittedUsage: [],
@@ -887,7 +919,9 @@ export async function runRemoteResponse(
               const usage = getModelEndUsage(data?.output);
               if (usage) {
                 const agentContext = graph?.getAgentContext?.(metadata);
-                collectedUsage.push(deps.contextualizeModelUsage(usage, metadata, agentContext));
+                const used = deps.contextualizeModelUsage(usage, metadata, agentContext);
+                collectedUsage.push(used);
+                meter?.add(used, { output: data?.output, runId: responseId });
               }
             },
           },
@@ -911,6 +945,7 @@ export async function runRemoteResponse(
             history: previousMessages,
             indexTokenCountMap,
             initialSummary,
+            compactionSemanticIndex,
             initialSessions,
             handlers,
             modelCallbacks: createApiModelCallbacks({
@@ -932,18 +967,22 @@ export async function runRemoteResponse(
             ...(request.store === true && { rater: createRemoteRater(step, services, deps) }),
             preview: responseRuntime.answerPreview?.(execution),
             ...(request.store === true && { subagents }),
+            meter,
             contextMeta:
               responseRuntime.pausedContextMeta() ??
               previousMessages[previousMessages.length - 1]?.contextMeta,
           },
           services,
         );
+        isSpent = answer.isSpent;
+        (aggregator ?? tracker).readUsage = answer.readUsage;
         const ending = await execute();
         return {
           run,
           ending,
           causes: answer.readCauses(),
           ratings: answer.readRatings(),
+          signatures: answer.readSignatures(),
           summary: answer.readSummary(),
           contextMeta: answer.readContextMeta(),
         };
@@ -951,12 +990,20 @@ export async function runRemoteResponse(
 
       /** Stores the turn and hands its answer to the host, which publishes it on settlement. */
       const stage = (
-        { run, causes, ratings, summary, contextMeta }: Awaited<ReturnType<typeof runGraph>>,
+        {
+          run,
+          causes,
+          ratings,
+          summary,
+          signatures,
+          contextMeta,
+        }: Awaited<ReturnType<typeof runGraph>>,
         response: Response,
-        { usage, mcpServerNames, subagents }: ResponseTracker | ResponseAggregator,
+        { usage, mcpServerNames, subagents, readUsage }: ResponseTracker | ResponseAggregator,
         transport: ReturnType<RemoteResponsesOutput['transport']>,
-      ) =>
-        turn.stage(
+      ) => {
+        const usageRecord = readUsage?.();
+        return turn.stage(
           {
             ...turnInput,
             run,
@@ -967,6 +1014,8 @@ export async function runRemoteResponse(
               ...(ratings.size > 0 && { [responseRatings]: ratings }),
               ...(summary && { [responseSummary]: summary }),
               ...(contextMeta && { [responseContextMeta]: contextMeta }),
+              ...(signatures && { [responseSignatures]: signatures }),
+              ...(usageRecord && { [responseUsageRecord]: usageRecord }),
               ...(subagents.size > 0 && { [responseSubagents]: copySubagentBuffers(subagents) }),
             },
             visibleOutputTokens: usage.outputTokens,
@@ -976,9 +1025,9 @@ export async function runRemoteResponse(
           },
           turnStorage,
         );
+      };
 
       if (aggregator == null) {
-        const tracker = helpers.createResponseTracker();
         output.beginStream();
 
         const handlerConfig: StreamHandlerConfig = {

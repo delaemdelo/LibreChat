@@ -25,6 +25,8 @@ const {
   createAgentEventBindingHandlers,
   createAgentTriggerIngressHandlers,
   createMessageFilterPii,
+  createContentFilter,
+  extractEventContent,
   createStoredChatReader,
 } = require('@librechat/api');
 const { ListModelsController, GetModelController } = require('~/server/controllers/agents/openai');
@@ -45,6 +47,7 @@ const {
   requireRemoteAgentAuth,
   checkRemoteAgentsFeature,
 } = require('./middleware');
+const redaction = require('~/server/services/Agents/redaction');
 const runIngress = require('~/server/services/Agents/host');
 const { chatCompletion } = require('./execution');
 const db = require('~/models');
@@ -92,9 +95,14 @@ router.post(
 router.post(
   '/events',
   agentEventUserLimiter,
+  redaction.events,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
     getConfig: (req) => req.config?.messageFilter?.pii,
+  }),
+  createContentFilter({
+    getFilters: (req) => req.config?.filters,
+    extract: (req) => extractEventContent(req.body),
   }),
   eventBindingHandlers.resolve,
   checkAgentTriggerPermission,
@@ -132,6 +140,7 @@ router.get('/events/:id', eventHandlers.getEvent);
 router.post(
   '/chat/completions',
   ...agentRunLimiters,
+  redaction.completions,
   runIngress.handOver('chat.completions'),
   ...chatCompletion,
 );

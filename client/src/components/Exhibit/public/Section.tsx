@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Permissions, PermissionTypes } from 'librechat-data-provider';
 import { Button, Dropdown, Input, Radio, Spinner, useToastContext } from '@librechat/client';
-import type { TArtifactKind, TArtifactLink } from 'librechat-data-provider';
+import type { TArtifactKind, TArtifactLink, TArtifactLinkEnds } from 'librechat-data-provider';
 import type { MouseEvent, RefObject } from 'react';
+import type { TranslationKeys } from '~/hooks';
 import {
   artifactError,
   useArtifactLinkQuery,
@@ -12,6 +13,7 @@ import {
 import useHasAccess from '~/hooks/Roles/useHasAccess';
 import { usePublicLinksOffered } from './offer';
 import useLocalize from '~/hooks/useLocalize';
+import { hasEnded } from './useLinked';
 import { publicUrl } from '../links';
 import CopyLink from '../CopyLink';
 import Hidden from './Hidden';
@@ -29,6 +31,14 @@ type Notice =
   | 'disabled'
   | { code: 'invalid_end'; maxDays: number }
   | null;
+
+/** Without `limits`, from an older server, every end is offered and the server decides. */
+const isOfferedEnd = (end: string, limits?: TArtifactLinkEnds): boolean => {
+  if (end === KEEP || !limits) {
+    return true;
+  }
+  return end === NO_END ? limits.endless : Number(end) <= limits.most;
+};
 
 const choiceOf = (link: TArtifactLink | null, shown: number): string => {
   if (!link) {
@@ -51,10 +61,13 @@ const NOTICES = {
 export default function Section({
   kind,
   shown,
+  isLive,
   artifactId,
 }: {
   kind: TArtifactKind;
   shown: number;
+  /** The page reads live data, which it never does for a visitor. */
+  isLive?: boolean;
   artifactId: string;
 }) {
   const localize = useLocalize();
@@ -71,6 +84,7 @@ export default function Section({
   const save = useSaveArtifactLinkMutation(artifactId);
   const withdraw = useWithdrawArtifactLinkMutation(artifactId);
   const link = query.data?.link ?? null;
+  const limits = query.data?.ends;
   const [choice, setChoice] = useState(() => choiceOf(link, shown));
   const [end, setEnd] = useState(KEEP);
   const [notice, setNotice] = useState<Notice>(null);
@@ -105,6 +119,15 @@ export default function Section({
     setEnd(KEEP);
   }, [link, shown]);
 
+  /** The limits may change while the dialog is open. A choice that is gone must not come back
+   *  with a later answer, and the button that it had turned on must not take the focus along. */
+  useLayoutEffect(() => {
+    if (!isOfferedEnd(end, limits)) {
+      setEnd(KEEP);
+      setNext({ to: address });
+    }
+  }, [end, limits]);
+
   if (!isOffered || (!mayPublish && !link)) {
     return null;
   }
@@ -119,20 +142,22 @@ export default function Section({
     })),
     { value: NEWEST, label: localize('com_ui_exhibit_public_newest') },
   ];
+  const newEnd = limits
+    ? localize('com_ui_exhibit_public_end_default_days', { count: limits.usual })
+    : localize('com_ui_exhibit_public_end_default');
   const ends = [
-    {
-      value: KEEP,
-      label: localize(
-        link ? 'com_ui_exhibit_public_end_keep' : 'com_ui_exhibit_public_end_default',
-      ),
-    },
+    { value: KEEP, label: link ? localize('com_ui_exhibit_public_end_keep') : newEnd },
     ...DAYS.map((days) => ({
       value: days,
       label: localize('com_ui_exhibit_public_days', { 0: days }),
     })),
     { value: NO_END, label: localize('com_ui_exhibit_public_end_none') },
-  ];
-  const isChanged = !link || choice !== choiceOf(link, shown) || end !== KEEP;
+  ].filter(({ value }) => isOfferedEnd(value, limits));
+  /** Saving a link that opens nothing makes it rest on this person, also if nothing else changes. */
+  const isChanged = !link || link.isBlocked || choice !== choiceOf(link, shown) || end !== KEEP;
+  const isEnded = link !== null && hasEnded(link);
+  /** With the end it has, such a link would still open nothing, also under another address. */
+  const needsEnd = isEnded && end === KEEP;
 
   const run = (event: MouseEvent<HTMLButtonElement>, replace = false) => {
     const from = event.currentTarget;
@@ -173,6 +198,13 @@ export default function Section({
     );
   };
 
+  let info: TranslationKeys = 'com_ui_exhibit_public_info';
+  if (isEnded) {
+    info = mayPublish ? 'com_ui_exhibit_public_ended' : 'com_ui_exhibit_public_ended_withdraw';
+  } else if (link?.isBlocked) {
+    info = mayPublish ? 'com_ui_exhibit_public_blocked' : 'com_ui_exhibit_public_blocked_withdraw';
+  }
+
   const message = (() => {
     if (notice === null) {
       return null;
@@ -199,7 +231,7 @@ export default function Section({
         <h3 id={`${id}-title`} className="text-sm font-semibold">
           {localize('com_ui_exhibit_public_heading')}
         </h3>
-        <p className="text-text-secondary text-xs">{localize('com_ui_exhibit_public_info')}</p>
+        <p className="text-text-secondary text-xs">{localize(info)}</p>
       </div>
       {query.isLoading && <Spinner className="size-4" aria-label={localize('com_ui_loading')} />}
       {query.isError && (
@@ -227,8 +259,7 @@ export default function Section({
               {link.version === null
                 ? localize('com_ui_exhibit_public_follows')
                 : localize('com_ui_exhibit_public_shows', { 0: String(link.version) })}
-              {' · '}
-              {endText(link)}
+              {!isEnded && ` · ${endText(link)}`}
             </p>
           )}
           {mayPublish && (
@@ -262,7 +293,7 @@ export default function Section({
               />
             </>
           )}
-          {!mayPublish && (
+          {!mayPublish && !link?.isBlocked && !isEnded && (
             <p className="text-text-secondary text-xs">
               {localize('com_ui_exhibit_public_withdraw_only')}
             </p>
@@ -272,6 +303,9 @@ export default function Section({
               kind === 'react' ? 'com_ui_exhibit_public_built' : 'com_ui_exhibit_public_files',
             )}
           </p>
+          {isLive && (
+            <p className="text-text-secondary text-xs">{localize('com_ui_exhibit_public_live')}</p>
+          )}
           {link && (
             <p className="text-text-secondary text-xs">
               {localize('com_ui_exhibit_public_old_versions')}
@@ -288,7 +322,7 @@ export default function Section({
                 ref={primary}
                 type="button"
                 size="sm"
-                disabled={isBusy || !isChanged}
+                disabled={isBusy || !isChanged || needsEnd}
                 onClick={run}
               >
                 {localize(link ? 'com_ui_exhibit_public_save' : 'com_ui_exhibit_public_make')}
@@ -299,7 +333,7 @@ export default function Section({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={isBusy}
+                disabled={isBusy || needsEnd}
                 onClick={(event) => run(event, true)}
               >
                 {localize('com_ui_exhibit_public_replace')}

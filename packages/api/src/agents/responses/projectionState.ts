@@ -1,14 +1,18 @@
+import type { TResponseUsage, ToolCause, ToolRating } from 'librechat-data-provider';
 import type { IAgentEventActorContextMeta } from '@librechat/data-schemas';
-import type { ToolCause, ToolRating } from 'librechat-data-provider';
 import type { ResponseReasoningReceipt, RunSummary, Response } from './types';
+import type { GoogleThoughtSignatures } from '~/endpoints/google/signatures';
 import type { SubagentBuffer } from '../aggregation';
+import type { UsageRecord } from '../meter';
 import {
   responseCauses,
   responseRatings,
   responseSummary,
   responseSubagents,
   responseToolRound,
+  responseSignatures,
   responseContextMeta,
+  responseUsageRecord,
   responsePrivateReasoning,
 } from './types';
 import { normalizeContextMeta } from '../contextMeta';
@@ -23,6 +27,8 @@ export interface ResponseTurnProjectionState {
   causes?: Array<[callId: string, cause: ToolCause]>;
   ratings?: Array<[callId: string, rating: ToolRating]>;
   contextMeta?: IAgentEventActorContextMeta;
+  signatures?: GoogleThoughtSignatures;
+  usage?: UsageRecord;
 }
 const maxRounds = 4096;
 const maxIdLength = 512;
@@ -30,6 +36,7 @@ const maxReceiptChars = 1_024_000;
 const maxRoundChars = 512_000;
 /** A pause stores this twice in one database document, which holds at most 16 MB. */
 const maxSubagentChars = 2_000_000;
+const maxSignatureChars = 1_000_000;
 
 /** The children of a run as a response is stored with them. The reply matters more than what they
  *  did: one that no longer fits is named, without its content. */
@@ -43,6 +50,10 @@ function captureSubagents(response: Response): ResponseTurnProjectionState['suba
   });
 }
 
+/** An answer without its signatures still continues: Gemini reads its calls as another model's. */
+const fitsSignatures = (signatures: GoogleThoughtSignatures): boolean =>
+  JSON.stringify(signatures).length <= maxSignatureChars;
+
 export function captureResponseProjectionState(
   response: Response,
 ): ResponseTurnProjectionState | undefined {
@@ -52,12 +63,16 @@ export function captureResponseProjectionState(
   const causes = [...(response[responseCauses] ?? [])];
   const ratings = [...(response[responseRatings] ?? [])];
   const contextMeta = response[responseContextMeta];
+  const signatures = response[responseSignatures];
+  const usage = response[responseUsageRecord];
   const kept = {
     ...(summary && { summary }),
     ...(subagents?.length && { subagents }),
     ...(causes.length && { causes }),
     ...(ratings.length && { ratings }),
     ...(contextMeta && { contextMeta }),
+    ...(signatures && fitsSignatures(signatures) && { signatures }),
+    ...(usage && { usage }),
   };
   const rounds: NonNullable<ResponseTurnProjectionState['rounds']> = [];
   let roundChars = 0;
@@ -98,6 +113,8 @@ export function readResponseProjectionState(
     subagents = [],
     causes = [],
     ratings = [],
+    signatures,
+    usage,
   } = state;
   const contextMeta = normalizeContextMeta(state.contextMeta);
   if (
@@ -109,6 +126,8 @@ export function readResponseProjectionState(
     (summary !== undefined && !Array.isArray(summary?.part?.content)) ||
     !Array.isArray(causes) ||
     !Array.isArray(ratings) ||
+    (signatures !== undefined && (signatures === null || typeof signatures !== 'object')) ||
+    (usage !== undefined && (usage === null || typeof usage !== 'object')) ||
     !Array.isArray(subagents) ||
     subagents.some((entry) => !entry?.[0] || !Array.isArray(entry[1]?.contentParts))
   )
@@ -159,6 +178,8 @@ export function readResponseProjectionState(
   if (causes.length) response[responseCauses] = new Map(causes);
   if (ratings.length) response[responseRatings] = new Map(ratings);
   if (contextMeta) response[responseContextMeta] = contextMeta;
+  if (signatures) response[responseSignatures] = signatures;
+  if (usage) response[responseUsageRecord] = usage;
   return reasoning;
 }
 
@@ -230,4 +251,48 @@ export function composeResponseCalls(
     ...(current[responseRatings] ?? []),
   ]);
   if (ratings.size) result[responseRatings] = ratings;
+  const before = previous[responseSignatures];
+  const after = current[responseSignatures];
+  if (before || after)
+    result[responseSignatures] = {
+      ...((before?.turns || after?.turns) && {
+        turns: [...(before?.turns ?? []), ...(after?.turns ?? [])],
+      }),
+      ...((before?.calls || after?.calls) && { calls: { ...before?.calls, ...after?.calls } }),
+    };
+}
+
+/** A price is kept only if every part has one: a chat would take the sum of some for the whole. */
+function joinUsage(
+  before: TResponseUsage | undefined,
+  { cost, ...after }: TResponseUsage,
+): TResponseUsage {
+  if (!before) return after;
+  return {
+    input: before.input + after.input,
+    output: before.output + after.output,
+    cacheWrite: before.cacheWrite + after.cacheWrite,
+    cacheRead: before.cacheRead + after.cacheRead,
+    ...(before.cost != null && cost != null && { cost: before.cost + cost }),
+  };
+}
+
+/** The cost of a reply written in parts, and the context as its last model call left it. */
+export function composeResponseUsage(
+  previous: Response,
+  current: Response,
+  result: Response,
+): void {
+  const before = previous[responseUsageRecord];
+  const after = current[responseUsageRecord];
+  if (!after) {
+    if (before) result[responseUsageRecord] = before;
+    return;
+  }
+  const summaryUsedTokens = after.summaryUsedTokens ?? before?.summaryUsedTokens;
+  result[responseUsageRecord] = {
+    ...(after.contextUsage && { contextUsage: after.contextUsage }),
+    ...(summaryUsedTokens != null && { summaryUsedTokens }),
+    ...(after.usage && { usage: joinUsage(before?.usage, after.usage) }),
+  };
 }

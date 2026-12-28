@@ -17,7 +17,9 @@ import type {
 } from 'librechat-data-provider';
 import type { IAgentEventActorContextMeta, StoredResponseRecord } from '@librechat/data-schemas';
 import type { SummaryContentBlock } from '@librechat/agents';
+import type { GoogleThoughtSignatures } from '~/endpoints/google/signatures';
 import type { SubagentBuffer } from '../aggregation';
+import type { UsageRecord } from '../meter';
 
 export type ResponseResumeAdmissionResult =
   | {
@@ -553,9 +555,19 @@ export const responseRatings: unique symbol = Symbol('responseRatings');
  *  no caller sees it. */
 export const responseContextMeta: unique symbol = Symbol('responseContextMeta');
 
+/** The signatures Gemini gave with the reply, which it reads again in the next turn. Omitted by JSON
+ *  serialization: no caller sees them. */
+export const responseSignatures: unique symbol = Symbol('responseSignatures');
+
+/** The context and the cost of the run, which a chat shows with the reply. Omitted by JSON
+ *  serialization: a caller gets its usage in the fields of the protocol. */
+export const responseUsageRecord: unique symbol = Symbol('responseUsageRecord');
+
 /** Open Responses API Response - All required fields per spec */
 export interface Response {
   [responseContextMeta]?: IAgentEventActorContextMeta;
+  [responseSignatures]?: GoogleThoughtSignatures;
+  [responseUsageRecord]?: UsageRecord;
   [responseSummary]?: RunSummary;
   [responseSubagents]?: ReadonlyMap<string, SubagentBuffer>;
   [responseCauses]?: ReadonlyMap<string, ToolCause>;

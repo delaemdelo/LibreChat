@@ -11,7 +11,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Constants } from '@librechat/agents';
-import { WORKSPACE_QUARANTINED_NOTICE } from 'librechat-data-provider';
+import { openapiToFunction, WORKSPACE_QUARANTINED_NOTICE } from 'librechat-data-provider';
 import { logger } from '@librechat/data-schemas';
 import { tool } from '@librechat/agents/langchain/tools';
 import type {
@@ -19,7 +19,11 @@ import type {
   ToolExecuteResult,
   ToolCallRequest,
 } from '@librechat/agents';
-import type { CodeWorkspaceOperation, PtcToolCallEvent } from 'librechat-data-provider';
+import type {
+  CodeWorkspaceOperation,
+  PtcToolCallEvent,
+  ToolProgressEvent,
+} from 'librechat-data-provider';
 import type { CodeExecutionContext } from './execution';
 import type { ServerRequest } from '~/types';
 import type { BackgroundToolWakeupRegistration } from './backgroundCompletion';
@@ -981,6 +985,33 @@ describe('createToolExecuteHandler', () => {
       expect(capturedArgs).toEqual([{ code: 'echo hi', timeout: 30000 }]);
     });
 
+    it('gives an action without parameters an object, not the text of one', async () => {
+      const { zodSchemas } = openapiToFunction(
+        {
+          openapi: '3.0.0',
+          info: { title: 'Clock', version: '1.0.0' },
+          servers: [{ url: 'https://api.example.com' }],
+          paths: { '/clock': { get: { operationId: 'getClock', responses: {} } } },
+        },
+        true,
+      );
+      const received: unknown[] = [];
+      const clock = tool(
+        async (input: unknown) => {
+          received.push(input);
+          return '12:00';
+        },
+        { name: 'getClock', description: 'The time', schema: zodSchemas?.getClock },
+      );
+      const handler = createToolExecuteHandler({
+        loadTools: async () => ({ loadedTools: [clock] }),
+      });
+
+      await invokeHandler(handler, [{ id: 'call_clock', name: 'getClock', args: {} }]);
+
+      expect(received).toEqual([{}]);
+    });
+
     it('preserves JSON-looking strings for string-schema tools', async () => {
       const capturedArgs: unknown[] = [];
       const payload = '{"serviceId":"svc","query":"SELECT price / 10.0 FROM default.uk_prices_3"}';
@@ -1800,6 +1831,75 @@ describe('createToolExecuteHandler', () => {
         tool_call_id: 'call_ptc',
         name: 'custom_tool',
         args: 'path=a.ts',
+      });
+    });
+
+    describe('progress that a tool reports', () => {
+      type Report = (progress: { progress: number; message?: string }) => void;
+      const run = async (
+        options: Partial<ToolExecuteOptions>,
+        work: (report?: Report) => Promise<unknown>,
+        mcp = true,
+      ) => {
+        const reporting = Object.assign(createMockTool('reporting', []), { mcp });
+        reporting.invoke.mockImplementation(async (_args, config) => {
+          await work((config.toolCall as { onProgress?: Report }).onProgress);
+          return { content: 'done', artifact: { session_id: '', files: [] } };
+        });
+        const pii = {
+          starterPatterns: [],
+          customPatterns: [{ id: 'p', label: 'p', regex: 'PROTECTED-[A-Z]+' }],
+          fields: ['output'],
+        };
+        const handler = createToolExecuteHandler({
+          loadTools: jest.fn(async () => ({
+            loadedTools: [reporting] as never[],
+            configurable: { req: { config: { filters: { toolArguments: { pii } } } } },
+          })),
+          ...options,
+        });
+        return invokeHandler(handler, [{ id: 'call-1', name: 'reporting', args: {} }]);
+      };
+
+      it('sends it while the call runs, and nothing after its result', async () => {
+        const events: ToolProgressEvent[] = [];
+        let late: Report | undefined;
+        const [result] = await run(
+          { emitToolProgress: (event) => events.push(event) },
+          async (report) => {
+            late = report;
+            report?.({ progress: 1, message: 'Reading' });
+          },
+        );
+        late?.({ progress: 2 });
+        expect(result.status).toBe('success');
+        expect(events).toEqual([{ tool_call_id: 'call-1', progress: 1, message: 'Reading' }]);
+      });
+
+      it('leaves out a text that the output filters block', async () => {
+        const events: ToolProgressEvent[] = [];
+        await run({ emitToolProgress: (event) => events.push(event) }, async (report) =>
+          report?.({ progress: 1, message: 'Reading PROTECTED-NAME' }),
+        );
+        expect(events).toEqual([{ tool_call_id: 'call-1', progress: 1 }]);
+      });
+
+      it('gives the tool nothing to report to where nobody can see it', async () => {
+        const seen: unknown[] = [];
+        await run({}, async (report) => seen.push(report));
+        expect(seen).toEqual([undefined]);
+      });
+
+      it('gives a tool that is not an MCP tool nothing to report to', async () => {
+        const seen: unknown[] = [];
+        const events: ToolProgressEvent[] = [];
+        await run(
+          { emitToolProgress: (event) => events.push(event) },
+          async (report) => seen.push(report),
+          false,
+        );
+        expect(seen).toEqual([undefined]);
+        expect(events).toEqual([]);
       });
     });
 
@@ -3451,6 +3551,29 @@ describe('createToolExecuteHandler', () => {
         ...(params.options ?? {}),
       });
     }
+
+    it('still reads a stored skill file while the run refuses its file tools', async () => {
+      const message = 'The environment changed. This tool was not run.';
+      const handler = makeHandler({
+        batchUploadCodeEnvFiles: jest.fn(),
+        options: {
+          loadTools: async () => ({
+            loadedTools: [],
+            configurable: { accessibleSkillIds: skillsInScope(), codeEnvAvailable: true },
+            unavailable: new Map([[Constants.READ_FILE, message]]),
+          }),
+        },
+      });
+
+      const [stored, sandbox] = await invokeHandler(handler, [
+        { id: 'skill', name: Constants.READ_FILE, args: { path: 'skills/brand-kit/SKILL.md' } },
+        { id: 'sandbox', name: Constants.READ_FILE, args: { path: '/mnt/data/notes.txt' } },
+      ]);
+
+      expect(stored).toMatchObject({ status: 'success' });
+      expect(stored.content).toContain('skill body');
+      expect(sandbox).toMatchObject({ status: 'error', errorMessage: message });
+    });
 
     it('injects the files a skill just uploaded into an execute_code call in the same batch', async () => {
       const capturedConfigs: Record<string, unknown>[] = [];
@@ -10450,14 +10573,19 @@ describe('createToolExecuteHandler', () => {
     const sources = ['body', 'cached', 'streamed', 'sandbox'] as const;
     const text = Array.from({ length: 660 }, (_, i) => `catalogue line ${i + 1}`).join('\n');
 
-    function readFixture(source: (typeof sources)[number], content = text, req?: never) {
+    function readFixture(
+      source: (typeof sources)[number],
+      content = text,
+      req?: never,
+      filePath?: string,
+    ) {
       const paths = {
         body: 'skills/codegraph/SKILL.md',
         cached: 'skills/codegraph/assets/shapes.sql',
         streamed: 'skills/codegraph/assets/shapes.sql',
         sandbox: '/mnt/data/catalogue.sql',
       };
-      const path = paths[source];
+      const path = filePath ?? paths[source];
       const getSkillByName = jest.fn(async () => ({
         _id: '507f1f77bcf86cd799439011' as unknown as never,
         name: 'codegraph',
@@ -10465,7 +10593,7 @@ describe('createToolExecuteHandler', () => {
         fileCount: 1,
         version: 1,
       }));
-      const getSkillFileByPath = jest.fn(async () => ({
+      const getSkillFileByPath = jest.fn(async (_skillId: unknown, _path: string) => ({
         file_id: 'revision-a',
         mimeType: 'text/plain',
         bytes: Buffer.byteLength(content),
@@ -10510,7 +10638,7 @@ describe('createToolExecuteHandler', () => {
         ]);
         return result;
       };
-      return { path, read, getDownloadStream, updateSkillFileContent };
+      return { path, read, getDownloadStream, getSkillFileByPath, updateSkillFileContent };
     }
 
     it.each(sources)(
@@ -10539,6 +10667,15 @@ describe('createToolExecuteHandler', () => {
         }
       },
     );
+
+    it('looks up a plugin file by the name it came with', async () => {
+      const relativePath = 'references/Prüfliste (2).md';
+      const path = `skills/codegraph/${relativePath}`;
+      const { read, getSkillFileByPath } = readFixture('cached', text, undefined, path);
+      const result = await read({ max_lines: 1 });
+      expect(result.status).toBe('success');
+      expect(getSkillFileByPath).toHaveBeenCalledWith(expect.anything(), relativePath);
+    });
 
     it.each(sources)('preserves a no-range full read for %s text', async (source) => {
       const { read, path } = readFixture(source);

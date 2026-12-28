@@ -1,9 +1,17 @@
 import { Constants } from 'librechat-data-provider';
-import type { IncompleteDetails, OutputItem, Response, Usage, UsageTotals } from './types';
+import type {
+  Usage,
+  Response,
+  OutputItem,
+  UsageTotals,
+  ResponseError,
+  IncompleteDetails,
+} from './types';
 import type { EarlyEnding } from '../remote/ending';
 import type { ResponseAggregator } from './service';
 import {
   composeResponseCalls,
+  composeResponseUsage,
   composeResponseSummary,
   composeResponseReasoning,
   composeResponseSubagents,
@@ -70,6 +78,15 @@ export function stoppedResponse(
     error: null,
     [responsePrivateReasoning]: undefined,
   };
+}
+
+/** A response as a failure ends it, with the output it left behind, like that of a Stop. */
+export function failedResponse(
+  response: Response,
+  output: OutputItem[],
+  error: ResponseError,
+): Response & { status: 'failed' } {
+  return { ...stoppedResponse(response, output), status: 'failed', error };
 }
 
 const INCOMPLETE_REASONS: Record<EarlyEnding, IncompleteDetails['reason']> = {
@@ -247,6 +264,7 @@ export function combineResponseSegments(
   composeResponseSummary(previous, current, result);
   composeResponseSubagents(previous, current, result);
   composeResponseCalls(previous, current, result);
+  composeResponseUsage(previous, current, result);
   composeResponseMCP(previous, current, result);
   /** The later part started from the state of the one before it. */
   const contextMeta = current[responseContextMeta] ?? previous[responseContextMeta];

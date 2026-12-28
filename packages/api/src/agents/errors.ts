@@ -6,17 +6,20 @@ import {
   stripLangChainTroubleshootingUrl,
 } from 'librechat-data-provider';
 import type { ZodIssue } from 'zod';
+import type { StatusDrop } from './failures/sentence';
 import {
   SdkAgentRuntimeError,
   getSdkAgentWriteErrorStatus,
   SDK_AGENT_RUNTIME_UNAVAILABLE_MESSAGE,
 } from './sdk';
+import { getProviderSentence, isProviderRateLimit } from './failures/sentence';
 import { MCPErrorCodes, isMCPInitializationError } from '~/mcp/errors';
 import { RunGrantPolicyError } from '~/agents/authority/policy';
 import { PreflightError } from '~/agents/authority/readiness';
 import { AGENT_TOOL_OPTIONS_LIMIT_EXCEEDED } from './options';
 import { OboTokenResolutionError } from '~/mcp/oauth/obo';
 import { isNothingToSendError } from './remote/empty';
+import { getProviderStatus } from '~/utils/errors';
 import { getRunRefusal } from '~/stream/admission';
 import { A2ARunError } from './a2a/errors';
 
@@ -42,6 +45,25 @@ export class AgentRunBalanceError extends Error {
   constructor() {
     super('Insufficient token balance for this request.');
     this.name = 'AgentRunBalanceError';
+  }
+}
+
+type NoAnswerCode = ErrorTypes.MODEL_NO_ANSWER | ErrorTypes.MODEL_TOOL_CALL_FAILED;
+
+const NO_ANSWER_MESSAGES: Record<NoAnswerCode, string> = {
+  [ErrorTypes.MODEL_NO_ANSWER]:
+    'The model stopped without writing an answer. Try again, or rephrase your message.',
+  [ErrorTypes.MODEL_TOOL_CALL_FAILED]:
+    'The model stopped before answering because it could not make a valid tool call. Try again, or rephrase your message.',
+};
+
+/** An API run whose model stopped without an answer, under the codes web chat shows for it. */
+export class ModelNoAnswerError extends Error {
+  readonly status = 502;
+
+  constructor(readonly code: NoAnswerCode) {
+    super(NO_ANSWER_MESSAGES[code]);
+    this.name = 'ModelNoAnswerError';
   }
 }
 
@@ -166,6 +188,29 @@ export function getLangChainErrorCode(error: unknown): string | undefined {
   return parseLangChainErrorCode(message);
 }
 
+/** Our own words for the refusal below, for callers and clients that cannot localize its code. */
+export const REASONING_TOOLS_MESSAGE =
+  'This model cannot reason and use tools together through the Chat Completions API. Turn on "Use Responses API" in the settings of the agent or chat, or set its reasoning effort to none.';
+
+/**
+ * Whether the provider refused tools on Chat Completions because the model reasons. The status and
+ * the parameter the provider names decide where it sends them; its text only tells this refusal
+ * from others about the same parameter, and stands alone where a gateway dropped the rest.
+ */
+export function isReasoningToolsRefusal(error: unknown): boolean {
+  if (error == null || typeof error !== 'object' || getProviderStatus(error) !== 400) {
+    return false;
+  }
+  const message = readErrorProperty(error, 'message');
+  if (typeof message !== 'string') {
+    return false;
+  }
+  const param = readErrorProperty(error, 'param');
+  return param == null
+    ? /function tools with reasoning_effort are not supported/i.test(message)
+    : param === 'reasoning_effort' && /\btools?\b/i.test(message) && message.includes('/responses');
+}
+
 export interface LangChainErrorOptions {
   /**
    * Whether the provider's own message may ride along as `info`. A gateway in front of the provider
@@ -176,10 +221,13 @@ export interface LangChainErrorOptions {
   maxProviderErrorChars?: number;
   /** Applies the caller's disclosure policy (for example redaction) to the included message. */
   formatProviderMessage?: (message: string) => string;
+  /**
+   * The error is a model call's own, so its status and provider code may name a rate limit that
+   * its library did not classify. An error of ours can carry the same status, so it is off by
+   * default.
+   */
+  fromProvider?: boolean;
 }
-
-/** A status prefix like `429 ` repeats what the classification already says. */
-const STATUS_PREFIX = /^\d{3}(?:\s+|$)/;
 
 /**
  * Typed payload the client localizes for a classified LangChain failure, or `undefined` when the
@@ -189,8 +237,15 @@ export function resolveLangChainError(
   error: unknown,
   options: LangChainErrorOptions = {},
 ): string | undefined {
+  if (isReasoningToolsRefusal(error)) {
+    return `${REASONING_TOOLS_MESSAGE}\n${JSON.stringify({ type: ErrorTypes.REASONING_TOOLS_REFUSED })}`;
+  }
   const code = getLangChainErrorCode(error);
-  const type = code == null ? undefined : LANGCHAIN_ERROR_TYPES[code];
+  const tagged = code == null ? undefined : LANGCHAIN_ERROR_TYPES[code];
+  let type = tagged;
+  if (type == null && options.fromProvider === true && isProviderRateLimit(error)) {
+    type = ErrorTypes.MODEL_RATE_LIMIT;
+  }
   if (type == null) {
     return undefined;
   }
@@ -200,9 +255,12 @@ export function resolveLangChainError(
   /** Formats a window past the limit before cutting, so redaction sees a whole address or token
    *  instead of a fragment the cut left behind. */
   const limit = getProviderErrorLimit(options.maxProviderErrorChars);
-  const message = getProviderErrorMessage(error, limit + PROVIDER_FORMAT_LOOKAHEAD)
-    ?.replace(STATUS_PREFIX, '')
-    .trim();
+  /** The classification already says what the status does. */
+  const message = getProviderErrorMessage(
+    error,
+    limit + PROVIDER_FORMAT_LOOKAHEAD,
+    tagged == null ? 'echoed' : 'any',
+  );
   const formatted = message ? (options.formatProviderMessage?.(message) ?? message) : '';
   const info = formatted.slice(0, limit).trim();
   return JSON.stringify(info ? { type, info } : { type });
@@ -377,6 +435,7 @@ function getProviderErrorLimit(maxChars: number | undefined): number {
 export function getProviderErrorMessage(
   error: unknown,
   maxChars: number = DEFAULT_MAX_PROVIDER_ERROR_CHARS,
+  drop?: StatusDrop,
 ): string | undefined {
   const raw =
     error != null && typeof error === 'object' ? readErrorProperty(error, 'message') : error;
@@ -384,7 +443,14 @@ export function getProviderErrorMessage(
     return undefined;
   }
   const limit = getProviderErrorLimit(maxChars);
-  const message = stripLangChainTroubleshootingUrl(raw.slice(0, limit + TROUBLESHOOTING_LOOKAHEAD))
+  /** Read before the cut, which would leave a JSON body no longer parseable. */
+  const sentence = getProviderSentence(raw, getProviderStatus(error), drop);
+  if (sentence == null) {
+    return undefined;
+  }
+  const message = stripLangChainTroubleshootingUrl(
+    sentence.slice(0, limit + TROUBLESHOOTING_LOOKAHEAD),
+  )
     .slice(0, limit)
     .trim();
   return message.length === 0 ? undefined : message;
@@ -463,6 +529,9 @@ export function getAgentErrorMetadata(
   }
   if (error instanceof AgentRunBalanceError) {
     return { status: error.status, code: error.code, type: error.type };
+  }
+  if (error instanceof ModelNoAnswerError) {
+    return { status: error.status, code: error.code };
   }
   // The request left the model nothing to read, which its sender can put right.
   if (isNothingToSendError(error)) {

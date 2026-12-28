@@ -8,6 +8,7 @@ const {
   createManualActivity,
   createDeadLetters,
   createCheckpointDeletionReclaimer,
+  createTriggerText,
   createAgentContinuationResolver,
   createAgentEventContinueResolver,
   createSubagentCompletionWakeupResolver,
@@ -88,6 +89,7 @@ const watchContinueAdapter = createWatchContinueResolver({
   },
   getGenerationJob: (conversationId) => GenerationJobManager.getJob(conversationId),
   getLast: methods.getLastAgentTriggerLaneDelivery,
+  giveUp: (...args) => require('../Events/subject').giveUp(...args),
 });
 const eventActorAdapter = createAgentEventContinueResolver({
   methods,
@@ -109,6 +111,7 @@ const queuedTurnLifecycle = createAgentQueuedTurnLifecycle({
     require('~/server/services/Config/app').getAppConfig(options),
   ),
   getGenerationAdmissionEvidence,
+  expedite: (...args) => service.expediteCompletionWakeups(...args),
   enqueue: (...args) => service.enqueue(...args),
   retireDelivery: (...args) => service.retire(...args),
   getDelivery: (...args) => service.getDelivery(...args),
@@ -128,6 +131,12 @@ service = createAgentTriggerService({
         idOnTheSource,
         failClosed: true,
       }),
+  }),
+  text: createTriggerText({
+    getUser: methods.getUserById,
+    getAppConfig: (...args) => require('~/server/services/Config/app').getAppConfig(...args),
+    getKey: () => process.env.CREDS_KEY ?? '',
+    store: methods,
   }),
   recordManualActivity: createManualActivity({
     getSubscription: subscriptions.get,
