@@ -219,6 +219,19 @@ git push origin main
 - Retention: правило в org dd → Settings → Packages (Container): keep 1 + keep `^(main|rc|dd)$`, remove `^sha256:|-([0-9a-f]{7,40})$`. Форс-прогон: admin → Monitoring → Cron Tasks → cleanup_rules → Run now.
   **Решение (2026-12-30): keep 1 — осознанная норма.** Откатный образ в registry не храним: откат = пересборка из git по BUILD_COMMIT (записан в HANDOFF и в метках образа, `docker inspect`), ~15–20 мин с нуля / 2–3 мин с кэшем agentbox. Локальные старые образы на ai и agentbox можно удалять сразу после выкладки новой версии.
 
+### Дисковая политика хостов (2026-12-30)
+- **agentbox** — сборочная машина: здесь живут git-клоны, Node 24 и build cache
+  (кэш ускоряет пересборку до 2–3 мин; старые слои чистить `docker builder prune -f`).
+- **ai.delaemdelo (prod)** — только исполнение: локальные образы = ровно то, что
+  требует работа последней выложенной сборки (сам образ + инфраструктурный стек
+  из compose). Никаких сборок, build cache и старых версий.
+  - `compose pull` не удаляет прежний тег — после деплоя старый образ снимать
+    руками: `docker rmi gitea.delaemdelo.com/dd/librechat:<старый.тег>`.
+  - Откат = `docker pull` из Gitea (если тег ещё там) либо пересборка из git
+    по BUILD_COMMIT (см. решение по retention выше).
+  - Проверка лишнего: `docker images` (сравнить с `docker ps --format {{.Image}}`),
+    `docker system df`, `docker builder du`.
+
 ### Сборка LibreChat на agentbox (Docker 29.x из репо docker.com)
 ```bash
 cd /root/repos/LibreChat
