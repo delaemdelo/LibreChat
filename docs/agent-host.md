@@ -27,6 +27,11 @@ the sandbox. The other `CODEAPI_JWT_*` settings go to both processes.
 `CREDS_KEY` and `CREDS_IV`, which open stored keys, also stay in the web process. The run process
 asks it for the keys of a run and does not start with either of the two.
 
+With `redact` in `filters.messages.pii` every person has a key of their own for the originals of
+their messages. It is stored encrypted with `CREDS_KEY`, where the database login of the run process
+cannot read it. The run process gets the key of one person only with a message of theirs in which
+something was replaced.
+
 If people connect their own computers for code execution, the variable that `pairing.tokenEnv` names
 in `librechat.yaml`, such as `CODE_BRIDGE_ADMIN_TOKEN`, is for the web process alone as well. The run
 process asks it for the state of a computer and does not start with that variable.
@@ -87,6 +92,15 @@ folder layout and does not work with it; the Helm chart can use either. The rele
    docker compose -f docker-compose.yml -f docker-compose.agent-host.yml up -d
    ```
 
+Keep this order: `librechat.yaml` first, then the start. The web process builds what the run process
+needs in the database, and only when it starts with `host` in its configuration. `up -d` does not
+restart a running container when only `librechat.yaml` changed, so after a later change to it
+restart both:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml restart api agent-host
+```
+
 ## MCP servers of type `stdio`
 
 The run process starts the programs of these servers, also for tool lists and MCP Apps. The web
@@ -98,6 +112,17 @@ process starts none and reaches them through the run process.
   in `.env.agent-host`. It cannot name one that the run process does not start with, such as
   `JWT_SECRET`.
 - The folder of `DEPLOYMENT_PLUGINS_DIR`, if you use one, has to be mounted into both.
+  A plugin that reads messages and is missing in `agent-host` counts as a failed check there.
+- `DEPLOYMENT_PLUGIN_HOOKS` has to have the same value in `.env` and in `.env.agent-host`. Agents
+  run in `agent-host`, so without it there the hooks of plugins check no tool call.
+- With every run the run process compares its plugins, their hooks and `agentPlugins.onGuardFailure`
+  with those of the web process, and writes an error to its log when they differ. The programs
+  behind the hooks are not compared. With `agentPlugins.requireGuards: true` in either process such
+  runs are not started. A direct API call gets a 503 at once. A new chat message is sent again for a
+  short while. Scheduled, event, queued and background work is tried again for as long as
+  `startWithinMinutes` allows.
+- `agentPlugins.requireGuards` finds a setup that is wrong or outdated. An `agent-host` of a release
+  that does not know the setting compares nothing, so update it before you rely on the setting.
 - If you limit the memory of `agent-host`, count these programs, of all users.
 - When the run process restarts, its programs end, and the web process connects to them again.
 
@@ -111,6 +136,18 @@ Two optional settings of `endpoints.agents.host`, in milliseconds:
 
 Both processes call remote A2A agents: variables that `librechat.yaml` names for them have to be in
 both files.
+
+## Recording what answers cost
+
+The run process has the web process record what an answer cost, and tries again while that fails. Two
+optional settings of `endpoints.agents.host`, in milliseconds, at most 300000 each:
+
+- `chargeAwayMs` (180000): how long it goes on while the web process does not answer. Keep it longer
+  than a restart of the web process: up to 60 seconds to stop, and its start.
+- `chargeFailedMs` (30000): how long it goes on once the web process has answered that it could not
+  record it. The end of the answer waits for this.
+
+After that the cost is not recorded, and the log of the run process has the amounts.
 
 ## The database logins
 
@@ -179,10 +216,36 @@ seconds. Both processes have to run the same release. Update them together with
 `docker compose pull` and `up -d`. If `mcpServers` changed, a run process that starts before the
 new web process knows only the old servers until the web process is up.
 
+Some releases change what the web process sends with a run. While only one of the two processes is
+updated, the run process then refuses runs before anything starts. A chat message waits in the
+browser and is sent again by itself for up to two minutes. API requests get a 503 with `Retry-After`.
+
+### Runs that wait
+
+Scheduled runs, runs of events, messages queued in a chat and background responses wait while it is
+certain that they have not started: no connection to the run process could be made, it was not ready
+yet, or it runs another release. They are tried again, after a few seconds at first and once or twice
+a minute later, and start when a run process takes them. Meanwhile the chat and the run history show
+"Waiting", and a queued message or a background response can be cancelled.
+
+- `startWithinMinutes` (60, at most 720) in `endpoints.agents.host` is how long they wait. After that
+  a scheduled run or an event counts as missed, "Not started in time", and a background response ends
+  as failed with the code `not_started_in_time`. An earlier latest start of a schedule or of
+  events applies as well. With 0 nothing waits, and a run is given up after a few seconds.
+- A run whose connection broke after it was sent may have started. It does not wait in this way.
+- If the web process was stopped too, a run whose time ended more than five minutes ago is given up
+  when it is back, and does not start late.
+- While it waits, a scheduled run keeps its place among the runs that may go at the same time.
+
+**When you update from a release without this setting,** queued runs wait for up to 60 minutes instead
+of being given up after a few seconds. A web process of the older release goes on giving up early
+until it is updated too.
+
 ## Health and metrics
 
 `/livez` answers as soon as the run process listens. `/readyz` also needs Redis, the indexes that the
 web process builds and a view `run_users` that leaves out all that this release leaves out. It
 returns 503 during shutdown. While an index, the view or a right is missing, the log of the run
-process names it. `/metrics` needs `METRICS_SECRET` in `.env.agent-host` and a scraper on the
+process names it. If it stays that way, restart the web process: it builds them only when it starts
+with `host` in `librechat.yaml`. `/metrics` needs `METRICS_SECRET` in `.env.agent-host` and a scraper on the
 `agents` network that sends it as a bearer token.

@@ -94,6 +94,7 @@ import { readLoggedAttachment } from '~/stream/internal/attachments';
 import { SCHEDULE_MCP_FAILURE_PATCH_LUA } from '../scheduleFailure';
 import { parseResolvedToolApprovals } from '~/agents/hitl/resume';
 import { createCheckpointNamespace } from '~/stream/checkpoints';
+import { parseResolvedToolInputs } from '~/agents/hitl/input';
 import { CallArgs, writesArgs } from '~/stream/internal/args';
 import { createToolTimingTracker } from '~/agents/toolTiming';
 import { parseRunTrigger } from '~/agents/authority/trigger';
@@ -930,6 +931,7 @@ const PROVIDER_BEGIN_LUA =
   'if redis.call("HGET", KEYS[1], "createdAt") ~= ARGV[1] then return 0 end ' +
   'if redis.call("HGET", KEYS[1], "providerExecutionId") ~= ARGV[2] then return 0 end ' +
   'if redis.call("HGET", KEYS[1], "status") ~= "running" then return 0 end ' +
+  'if redis.call("HGET", KEYS[1], "providerLeaseRevoked") == ARGV[2] then return 0 end ' +
   'if redis.call("HGET", KEYS[1], "providerDrained") ~= "1" then return 0 end ' +
   'if redis.call("HGET", KEYS[1], "providerExecutionStartedId") == ARGV[2] ' +
   'and (ARGV[4] ~= "" or redis.call("HEXISTS", KEYS[1], "providerLeaseToken") == 1) then return 0 end ' +
@@ -1987,7 +1989,7 @@ const STEER_CLOSE_DRAIN_LUA =
   'return encoded';
 
 /** Decision kinds the SDK can emit, used to sanity-check persisted records. */
-const KNOWN_INTERRUPT_TYPES = new Set(['tool_approval', 'ask_user_question']);
+const KNOWN_INTERRUPT_TYPES = new Set(['tool_approval', 'ask_user_question', 'tool_input']);
 
 /** Recovery window (seconds) for parked steers when `completedTtl` is
  *  configured to 0 — Redis rejects `EX 0`, which would silently kill
@@ -3114,7 +3116,11 @@ export class RedisJobStore implements IJobStoreV2 {
     );
   }
 
-  async findLostProviders(afterMs: number, everyMs: number): Promise<LostProvider[]> {
+  async findLostProviders(
+    afterMs: number,
+    everyMs: number,
+    startWithinMs?: number,
+  ): Promise<LostProvider[]> {
     if ((await this.redis.set(KEYS.lostProviderSweep, '1', 'PX', everyMs, 'NX')) == null) return [];
     const [streamIds, [seconds]] = await Promise.all([
       this.redis.smembers(KEYS.runningJobs),
@@ -3122,15 +3128,22 @@ export class RedisJobStore implements IJobStoreV2 {
     ]);
     const now = Number(seconds) * 1000;
     const read = async (streamId: string): Promise<LostProvider | null> => {
-      const [createdAt, provider, expires, revoked] = await this.redis.hmget(
+      const [createdAt, started, expires, revoked, reserved, activeAt] = await this.redis.hmget(
         KEYS.job(streamId),
         'createdAt',
         'providerExecutionStartedId',
         'providerLeaseExpiresAt',
         'providerLeaseRevoked',
+        'providerExecutionId',
+        'lastActiveAt',
       );
-      if (!createdAt || !provider || !expires) return null;
-      if (revoked !== provider && now < Number(expires) + afterMs) return null;
+      const provider = started ?? reserved;
+      if (!createdAt || !provider) return null;
+      /** The claim decides which of the runs without a start are lost. */
+      const end = started
+        ? expires && Number(expires) + afterMs
+        : startWithinMs && Number(activeAt ?? createdAt) + startWithinMs;
+      if (!end || (revoked !== provider && now < end)) return null;
       return { streamId, createdAt: Number(createdAt), provider };
     };
     const lost: LostProvider[] = [];
@@ -3146,6 +3159,7 @@ export class RedisJobStore implements IJobStoreV2 {
     { streamId, createdAt, provider }: LostProvider,
     afterMs: number,
     claimMs: number,
+    startWithinMs?: number,
   ): Promise<boolean> {
     const claimed = await this.redis.eval(
       CLAIM_LOST_PROVIDER_LUA,
@@ -3155,6 +3169,7 @@ export class RedisJobStore implements IJobStoreV2 {
       provider,
       String(afterMs),
       String(claimMs),
+      startWithinMs == null ? '' : String(startWithinMs),
     );
     return claimed === 1;
   }
@@ -4554,8 +4569,9 @@ export class RedisJobStore implements IJobStoreV2 {
     userId: string,
     tenantId?: string,
     accept?: ActiveJobFilter,
+    onSettling?: (job: SerializableJobData) => void,
   ): Promise<string[]> {
-    return this.getJobIdsByUser(userId, tenantId, false, accept);
+    return this.getJobIdsByUser(userId, tenantId, false, accept, onSettling);
   }
 
   async getCleanupBlockingJobIdsByUser(userId: string, tenantId?: string): Promise<string[]> {
@@ -4585,6 +4601,7 @@ export class RedisJobStore implements IJobStoreV2 {
     tenantId: string | undefined,
     includeUndrained: boolean,
     accept?: ActiveJobFilter,
+    onSettling?: (job: SerializableJobData) => void,
   ): Promise<string[]> {
     const userJobsKey = KEYS.userJobs(userId, tenantId);
     const trackedIds = await this.redis.smembers(userJobsKey);
@@ -4633,6 +4650,7 @@ export class RedisJobStore implements IJobStoreV2 {
           activeIds.push(streamId);
         }
       } else {
+        if (belongsToUser && job?.terminalPersistencePending === true) onSettling?.(job);
         // Self-heal from durable state instead of a raw SREM, which could remove
         // a replacement's membership after the read.
         const currentJob = await this.reconcileJobMembership(streamId, {
@@ -6400,6 +6418,9 @@ export class RedisJobStore implements IJobStoreV2 {
       eventProject: data.eventProject ? JSON.parse(data.eventProject) : undefined,
       ephemeralRun: data.ephemeralRun ? JSON.parse(data.ephemeralRun) : undefined,
       codeApprovalMode: CODE_APPROVAL_MODES.find((mode) => mode === data.codeApprovalMode),
+      codeApprovalModeSentAt: data.codeApprovalModeSentAt
+        ? parseInt(data.codeApprovalModeSentAt, 10)
+        : undefined,
       userSubmittedPaths: data.userSubmittedPaths ? JSON.parse(data.userSubmittedPaths) : undefined,
       userSubmittedMessageFieldPaths: data.userSubmittedMessageFieldPaths
         ? JSON.parse(data.userSubmittedMessageFieldPaths)
@@ -6438,6 +6459,7 @@ export class RedisJobStore implements IJobStoreV2 {
       previewTasks: data.previewTasks ? parsePreviewTasks(data.previewTasks) : undefined,
       a2aAnswers: data.a2aAnswers || undefined,
       runTicketId: data.runTicketId || undefined,
+      writesChat: data.writesChat === '1' ? true : undefined,
       agentEventDeliveryKey: data.agentEventDeliveryKey || undefined,
       agentEventInvocationKey: data.agentEventInvocationKey || undefined,
       agentEventInvocationGenerationCreatedAt: data.agentEventInvocationGenerationCreatedAt
@@ -6568,6 +6590,7 @@ export class RedisJobStore implements IJobStoreV2 {
       a2aPausedTasks: parseA2APausedTasks(data.a2aPausedTasks),
       resolvedAskUserQuestions: this.parseResolvedAskUserQuestions(data.resolvedAskUserQuestions),
       resolvedToolApprovals: parseResolvedToolApprovals(data.resolvedToolApprovals),
+      resolvedToolInputs: parseResolvedToolInputs(data.resolvedToolInputs),
       pendingActionId: data.pendingActionId || undefined,
       lastActiveAt: data.lastActiveAt ? parseInt(data.lastActiveAt, 10) : undefined,
       /** `markActivityLabels` persists this, so it has to be read back:

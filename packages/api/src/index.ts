@@ -42,6 +42,7 @@ export { limitExchanges } from './mcp/oauth/exchange';
 export * from './mcp/auth';
 export * from './mcp/zod';
 export * from './mcp/errors';
+export * from './mcp/questions';
 export * from './mcp/audit';
 export * from './mcp/loading';
 export * from './mcp/openid';
@@ -129,6 +130,7 @@ export * from './projects';
 export * from './marketplace';
 /* Conversations */
 export * from './conversations';
+export * from './presets';
 export * from './titles';
 /* Messages */
 export * from './messages';
@@ -147,6 +149,7 @@ export * from './plugins';
 export * from './endpoints';
 /* Files */
 export * from './files';
+export { deliverImages } from './files/delivery';
 /* Images */
 export * from './images';
 /* Storage */
@@ -222,6 +225,7 @@ export * from './channels/discord/personal';
 export * from './channels/discord/keys';
 export * from './channels/workspaces';
 export * from './channels/workspaceHttp';
+export * from './channels/sharing';
 export * from './channels/workspaceRuntime';
 export * from './channels/workspaceBindings';
 export * from './channels/workspaceAdmin';

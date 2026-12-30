@@ -502,6 +502,31 @@ describe('reconciliation consults the durable trigger delivery', () => {
     );
   });
 
+  it.each([
+    [
+      'missed when no process took it in time',
+      { code: 'START_EXPIRED', status: 503 },
+      { status: 'missed', error: 'not_started', clearConversationId: true },
+    ],
+    [
+      'refused when its agent is gone or closed to its owner',
+      { code: 'FIRE_REJECTED', status: 403 },
+      { status: 'error', error: 'no_access', clearConversationId: true },
+    ],
+  ])('settles an undelivered run as %s', async (_name, failure, outcome) => {
+    const methods = await runReconcile(joblessRun(YOUNG()), async () => ({
+      status: 'dead',
+      lastError: {
+        message: 'internal text',
+        certainty: 'definite' as const,
+        retryable: false,
+        attemptedAt: new Date(),
+        ...failure,
+      },
+    }));
+    expect(methods.recordRunOutcome).toHaveBeenCalledWith(expect.objectContaining(outcome));
+  });
+
   it('replays admission-only MCP evidence without consulting a generation job', async () => {
     const methods = makeMethods(makeClaimedSchedule());
     (methods.getRunsForReconciliation as jest.Mock).mockResolvedValue([
@@ -1446,7 +1471,11 @@ describe('runTick at capacity', () => {
     const methods = held();
     await liveTick(makeDeps(methods, full));
 
-    expect(methods.markCapacityFull).toHaveBeenCalledWith(expect.any(Date), undefined);
+    expect(methods.markCapacityFull).toHaveBeenCalledWith(
+      expect.any(Date),
+      expect.any(Date),
+      undefined,
+    );
   });
 
   it("notes only the schedule held back by its owner's lower limit", async () => {
@@ -1455,6 +1484,8 @@ describe('runTick at capacity', () => {
       user ? { ...LIMITS, fireConcurrency: 1 } : LIMITS;
     await liveTick(makeDeps(methods, { ...full, getLimits }));
 
-    expect(methods.markCapacityFull).toHaveBeenCalledWith(expect.any(Date), ['sched-1']);
+    expect(methods.markCapacityFull).toHaveBeenCalledWith(expect.any(Date), expect.any(Date), [
+      'sched-1',
+    ]);
   });
 });

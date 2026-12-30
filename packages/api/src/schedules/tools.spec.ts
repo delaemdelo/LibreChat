@@ -77,6 +77,7 @@ interface Setup {
   permissions?: Partial<Record<Permissions, boolean>>;
   capability?: boolean;
   request?: object;
+  delegatedIntegrations?: boolean;
   locals?: Record<string, string>;
   deps?: Partial<ScheduleWriteDeps>;
   conversationId?: string;
@@ -113,7 +114,15 @@ async function open(setup: Setup = {}) {
   const getRoleByName = jest.fn(async () => role as never);
   const config = {
     interfaceConfig: { schedules: true },
-    endpoints: { agents: { schedule: setup.schedule, toolApproval: setup.toolApproval } },
+    endpoints: {
+      agents: {
+        schedule: setup.schedule,
+        toolApproval: setup.toolApproval,
+        ...(setup.delegatedIntegrations && {
+          remoteApi: { integrations: { mode: 'delegated' } },
+        }),
+      },
+    },
   } as unknown as AppConfig;
   const req = {
     config,
@@ -190,7 +199,11 @@ async function open(setup: Setup = {}) {
   const call = async (
     name: string,
     args: object,
-    { toolCallId = `call-${++calls}`, messageId = 'message-1' } = {},
+    {
+      toolCallId = `call-${++calls}`,
+      messageId = 'message-1',
+      signal,
+    }: { toolCallId?: string; messageId?: string; signal?: AbortSignal } = {},
   ): Promise<Outcome> => {
     const tool = await resolve({ tool: name, req, agent, toolRegistry })?.();
     if (!tool) throw new Error(`${name} was not loaded`);
@@ -198,6 +211,7 @@ async function open(setup: Setup = {}) {
       tool.invoke(
         { id: toolCallId, name, args, type: 'tool_call' },
         {
+          signal,
           configurable: {
             requestBody: { messageId, conversationId: setup.conversationId ?? CHAT },
           },
@@ -221,6 +235,34 @@ async function open(setup: Setup = {}) {
     stored: (): Promise<ISchedule[]> => methods.getSchedulesByUser(userId),
   };
 }
+
+it.each(['request', 'worker'] as const)(
+  'keeps a delegated API key from creating a schedule under its owner (%s)',
+  async (source) => {
+    const record = jest.mocked(getBackgroundResponseWorkerRecord);
+    if (source === 'worker') {
+      record.mockReturnValue({ sourceKeyId: 'delegated-key' } as ReturnType<typeof record>);
+    }
+    try {
+      const { toolNames, call, resolve, stored } = await open({
+        request: source === 'request' ? { apiKeyId: 'delegated-key' } : undefined,
+        delegatedIntegrations: true,
+        schedule: { unattended: true },
+        toolApproval: { allow: [CREATE_SCHEDULE] },
+      });
+
+      expect(toolNames).toContain(LIST_SCHEDULES);
+      expect(toolNames).not.toContain(CREATE_SCHEDULE);
+      expect(resolve(CREATE_SCHEDULE)).toBeNull();
+      expect(await call(LIST_SCHEDULES, {})).toMatchObject({
+        cannot_create: { code: 'delegated_api_key' },
+      });
+      expect(await stored()).toEqual([]);
+    } finally {
+      record.mockReset();
+    }
+  },
+);
 
 describe('a run that was handed over', () => {
   it('has the web process create, list and cancel, with what its request says', async () => {
@@ -605,6 +647,27 @@ describe('list_schedules and cancel_schedule', () => {
     const { created } = await create({ in_minutes: 5 });
     expect((await call(CANCEL_SCHEDULE, { id: created?.id })).cancelled?.id).toBe(created?.id);
     expect(await stored()).toHaveLength(0);
+  });
+
+  it('removes nothing after a Stop landed while the schedule was looked up', async () => {
+    const { create, call, deleteSchedule, stored } = await open();
+    const { created } = await create({ in_minutes: 5 });
+    const controller = new AbortController();
+    const read = methods.getScheduleById;
+    const spy = jest.spyOn(methods, 'getScheduleById').mockImplementation(async (...args) => {
+      const schedule = await read(...args);
+      controller.abort();
+      return schedule;
+    });
+
+    await expect(
+      call(CANCEL_SCHEDULE, { id: created?.id }, { signal: controller.signal }),
+    ).rejects.toThrow();
+    await new Promise(setImmediate);
+    spy.mockRestore();
+
+    expect(deleteSchedule).not.toHaveBeenCalled();
+    expect(await stored()).toHaveLength(1);
   });
 
   it("leaves the person's own, another agent's and another person's alone", async () => {

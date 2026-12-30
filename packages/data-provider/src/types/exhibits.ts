@@ -269,11 +269,25 @@ export type TArtifactLink = {
   /** Null when it has no end. */
   expiresAt: string | null;
   createdAt: string;
+  /** It opens nothing now: whoever chose its present state may not make the artifact public. */
+  isBlocked?: true;
+};
+
+/** What may be chosen as the end of a link, as the server checks it. */
+export type TArtifactLinkEnds = {
+  /** Days a new link lasts when nothing is chosen. */
+  usual: number;
+  /** The most days that can be chosen. */
+  most: number;
+  /** Whether a link may have no end. */
+  endless: boolean;
 };
 
 export type TArtifactLinkState = {
   /** Null: the artifact has no public link. */
   link: TArtifactLink | null;
+  /** Only for who may make public links. An older server does not send it. */
+  ends?: TArtifactLinkEnds;
   /** Pages may show other artifacts here, which visitors may not see. */
   hasEmbeds?: true;
 };
@@ -437,6 +451,8 @@ export type TArtifactEntry = TArtifact & {
   owner?: string;
   /** It is shared with everyone, and not only with this person. */
   everyone?: true;
+  /** It has a public link. Only told to whoever may share it. */
+  isLinked?: true;
 };
 export type TArtifactList = { data: TArtifactEntry[]; nextCursor: string | null };
 

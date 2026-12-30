@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
   logger,
   getTenantId,
@@ -19,6 +18,7 @@ import type {
   SlackRouteStorage,
   SlackUserPreferenceStorage,
   AgentChannelMethods,
+  AllMethods,
 } from '@librechat/data-schemas';
 import type { SharedSlackRoute, SharedSlackSigner } from 'librechat-data-provider';
 import type { Request, Response, RequestHandler } from 'express';
@@ -26,6 +26,7 @@ import type { createSlackWorkspaceSettingsReader } from './workspaceRuntime';
 import type { SlackGatewayPulse } from './workspaceAdmin';
 import type { SlackWorkspaceFetch } from './workspaces';
 import type { ChannelAuthority } from './authority';
+import { signsSlackRequest, isPlainAddressCheck } from './signing';
 import { decryptCredential } from '~/crypto/credentials';
 import { acceptsChannelServiceToken } from './service';
 import { getSafeErrorMetadata } from '~/utils/errors';
@@ -75,8 +76,21 @@ function holdsApps(tenantId: string): boolean {
   return tenantIdSchema.safeParse(tenantId).success;
 }
 
-/** Trusted gateway operations resolve a signed Slack installation before entering its tenant. */
-export function createSlackDispatchHandlers(deps: {
+export interface SlackDirectory {
+  hasAgent: (id: string) => Promise<boolean>;
+  owners: (ids: string[]) => Promise<Set<string>>;
+}
+
+export function createSlackDirectory(
+  db: Pick<AllMethods, 'findAgentIdentity' | 'findExistingUserIds'>,
+): SlackDirectory {
+  return {
+    hasAgent: async (id) => (await db.findAgentIdentity(id)) != null,
+    owners: db.findExistingUserIds,
+  };
+}
+
+interface SlackDispatchDependencies extends SlackDirectory {
   readSettings: ReturnType<typeof createSlackWorkspaceSettingsReader>;
   workspaces: SlackWorkspaceStorage;
   dispatch: SlackDispatchStorage;
@@ -96,7 +110,10 @@ export function createSlackDispatchHandlers(deps: {
       reason?: 'signing_secret_unreadable';
     },
   ) => void;
-}): {
+}
+
+/** Trusted gateway operations resolve a signed Slack installation before entering its tenant. */
+export function createSlackDispatchHandlers(deps: SlackDispatchDependencies): {
   bootstrap: RequestHandler;
   app: RequestHandler;
   signer: RequestHandler;
@@ -238,41 +255,66 @@ export function createSlackDispatchHandlers(deps: {
           res.sendStatus(404);
           return;
         }
-        const age = Math.abs((deps.now ?? Date.now)() / 1000 - Number(timestamp));
+        const now = new Date((deps.now ?? Date.now)());
+        const age = Math.abs(now.getTime() / 1000 - Number(timestamp));
         if (age > settings.channels.signatureToleranceSeconds) {
           res.json({ signed: false } satisfies SharedSlackSigner);
           return;
         }
         const body = Buffer.from(input.data.body, 'base64');
-        const given = Buffer.from(signature);
-        let saved = await deps.workspaces.signingSecrets(appId, teamId);
-        if (teamId && saved.length > TEAM_APP_LIMIT) {
-          saved = saved.slice(0, TEAM_APP_LIMIT);
-          const team = `${tenantId}:${teamId}`;
-          if (!crowded.has(team)) {
-            crowded.add(team);
-            logger.warn(
-              `[SlackDispatch] Only the ${TEAM_APP_LIMIT} apps with the newest secrets are tried ` +
-                `for a shortcut that names no app, and team ${teamId} has more`,
-            );
+        const matching = async () => {
+          let saved = await deps.workspaces.signingSecrets(appId, teamId);
+          if (teamId && saved.length > TEAM_APP_LIMIT) {
+            saved = saved.slice(0, TEAM_APP_LIMIT);
+            const team = `${tenantId}:${teamId}`;
+            if (!crowded.has(team)) {
+              crowded.add(team);
+              logger.warn(
+                `[SlackDispatch] Only the ${TEAM_APP_LIMIT} apps with the newest secrets are tried ` +
+                  `for a shortcut that names no app, and team ${teamId} has more`,
+              );
+            }
           }
+          const signers = await Promise.all(
+            saved.map(async (app) => {
+              const secret = await readSecret(app);
+              if (secret === undefined) return undefined;
+              return signsSlackRequest(secret, { timestamp, signature, body }) ? app : undefined;
+            }),
+          );
+          return signers.filter((app) => app !== undefined);
+        };
+        let [signer, another] = await matching();
+        /*
+         * An app that is being created has no saved secret yet. Its address check is kept while
+         * setup is open, for a gateway that can answer it without counting it as checked.
+         */
+        let held = false;
+        if (
+          !signer &&
+          input.data.addressCheck &&
+          !appId &&
+          !teamId &&
+          req.query?.heldChecks === '1' &&
+          isPlainAddressCheck(body)
+        ) {
+          held = await deps.workspaces.holdAddressCheck({
+            at: now,
+            timestamp,
+            signature,
+            body: body.toString('base64'),
+          });
+          /* A secret saved while the check was being kept did not see it, so look once more. */
+          if (held) [signer, another] = await matching();
         }
-        const signers = await Promise.all(
-          saved.map(async (app) => {
-            const secret = await readSecret(app);
-            if (secret === undefined) return undefined;
-            const digest = createHmac('sha256', secret)
-              .update(`v0:${timestamp}:`)
-              .update(body)
-              .digest('hex');
-            return timingSafeEqual(given, Buffer.from(`v0=${digest}`)) ? app : undefined;
-          }),
-        );
-        const [signer, another] = signers.filter((app) => app !== undefined);
         if (!signer) {
-          res.json({ signed: false } satisfies SharedSlackSigner);
+          res.json(
+            (held ? { signed: false, held } : { signed: false }) satisfies SharedSlackSigner,
+          );
           return;
         }
+        /* Judged now, whether it is recorded or refused: no later save may use it. */
+        if (held) await deps.workspaces.claimAddressChecks([signature]);
         if (another) {
           res.json({ signed: true } satisfies SharedSlackSigner);
           return;
@@ -281,7 +323,7 @@ export function createSlackDispatchHandlers(deps: {
           await deps.workspaces.markEventsVerified(
             signer.appId,
             signer.encryptedSigningSecret,
-            new Date((deps.now ?? Date.now)()),
+            now,
           );
         res.json({ signed: true, appId: signer.appId } satisfies SharedSlackSigner);
       });
@@ -303,9 +345,8 @@ export function createSlackDispatchHandlers(deps: {
         return;
       }
       await tenantStorage.run({ tenantId: workspace.tenantId }, async () => {
-        const isActiveWorkspaceChannel = (
-          channel: Awaited<ReturnType<typeof deps.channels.getAgentChannelMetadata>>,
-        ) => {
+        type Metadata = Awaited<ReturnType<typeof deps.channels.getAgentChannelMetadata>>;
+        const isActiveWorkspaceChannel = (channel: Metadata) => {
           return (
             channel?.type === 'slack' &&
             channel.status === 'active' &&
@@ -317,6 +358,7 @@ export function createSlackDispatchHandlers(deps: {
         if (target.kind === 'thread')
           deps.markEvent?.(workspace.workspaceId, !workspace.lastEventAt);
         let channelId: string | null = null;
+        let preferred: Metadata = null;
         let retiredThread = false;
         if (target.kind === 'thread') {
           const threadChannelId = await deps.dispatch.thread(
@@ -344,39 +386,45 @@ export function createSlackDispatchHandlers(deps: {
                 actor.userId === pref?.userId &&
                 channel &&
                 isActiveWorkspaceChannel(channel) &&
-                (await deps.authority.canViewAgent(actor, channel.agentId))
+                // Keep the existing fallback for lost access, but never silently send a
+                // deleted preference's message to a different agent.
+                ((await deps.authority.canViewAgent(actor, channel.agentId)) ||
+                  !(await deps.hasAgent(channel.agentId)))
               ) {
-                res.json({
-                  kind: 'bound',
-                  workspaceId: workspace.workspaceId,
-                  tenantId: workspace.tenantId || '_',
-                  channelId: channel.channelId,
-                } satisfies SharedSlackRoute);
-                return;
+                preferred = channel;
               }
             }
             channelId =
+              preferred?.channelId ??
               (await deps.routes.resolve(workspace.workspaceId, target.externalChannelId))
-                ?.channelId ?? null;
+                ?.channelId ??
+              null;
           }
         } else if (target.kind === 'run')
           channelId = await deps.dispatch.run(workspace.workspaceId, target.runId);
         else if (target.kind === 'link') channelId = await deps.dispatch.link(target.linkId);
         else
           channelId = await deps.dispatch.message(workspace.workspaceId, target.externalMessageKey);
-        if (
-          channelId &&
-          isActiveWorkspaceChannel(await deps.channels.getAgentChannelMetadata(channelId))
-        ) {
-          res.json({
-            kind: 'bound',
-            workspaceId: workspace.workspaceId,
-            tenantId: workspace.tenantId || '_',
-            channelId,
-          } satisfies SharedSlackRoute);
-          return;
+        const channel =
+          preferred ?? (channelId ? await deps.channels.getAgentChannelMetadata(channelId) : null);
+        const active = isActiveWorkspaceChannel(channel);
+        if (channel && active) {
+          // A binding can outlive either record. Only a confirmed absence is terminal.
+          const [exists, owners] = await Promise.all([
+            deps.hasAgent(channel.agentId),
+            deps.owners([channel.createdBy]),
+          ]);
+          if (exists && owners.has(channel.createdBy)) {
+            res.json({
+              kind: 'bound',
+              workspaceId: workspace.workspaceId,
+              tenantId: workspace.tenantId || '_',
+              channelId: channel.channelId,
+            } satisfies SharedSlackRoute);
+            return;
+          }
         }
-        if (target.kind !== 'thread') {
+        if (target.kind !== 'thread' && !active) {
           res.sendStatus(404);
           return;
         }

@@ -25,8 +25,10 @@ const {
   createDeploymentSkillMethods,
   createSkillFileSaver,
   createSkillLearningDeps,
+  createSkillUseCheck,
   createSkillManagementFileSaver,
   createSkillStorageResolver,
+  getDeploymentSkillIdByName,
   isDeploymentSkillFileSource,
   getDeploymentSkillDownloadStream,
   bindToolPlan,
@@ -92,20 +94,20 @@ function getSkillManagementFileSaver() {
   return saveSkillManagementFileContent;
 }
 
-function canCreateSkill({ req }) {
+function canCreateSkill({ req, user = req.user }) {
   return checkAccess({
-    req,
-    user: req.user,
+    user,
     permissionType: PermissionTypes.SKILLS,
     permissions: [Permissions.USE, Permissions.CREATE],
     getRoleByName: db.getRoleByName,
   });
 }
 
-function canEditSkill({ req, skillId }) {
+function canEditSkill({ req, skillId, user = req.user }) {
   return checkPermission({
     userId: req.user.id,
-    role: req.user.role,
+    role: user.role,
+    idOnTheSource: user.idOnTheSource,
     resourceType: ResourceType.SKILL,
     resourceId: skillId,
     requiredPermission: PermissionBits.EDIT,
@@ -222,6 +224,7 @@ function buildAgentToolContext({ agent, config }) {
     accessibleMcpServerNames: config.accessibleMcpServerNames,
     accessibleSkillIds: config.accessibleSkillIds,
     activeSkillNames: config.activeSkillNames,
+    skillScope: config.skillScope,
     codeEnvAvailable: config.codeEnvAvailable,
     codeExecutionContext: config.codeExecutionContext,
     skillAuthoringAvailable: config.skillAuthoringAvailable,
@@ -280,6 +283,7 @@ function enrichLoadedToolsWithAgentContext({ result, req, ctx = {}, fallback = {
       accessibleSkillIds: ctx.accessibleSkillIds ?? fallback.accessibleSkillIds,
       skillPrimedIdsByName: ctx.skillPrimedIdsByName ?? fallback.skillPrimedIdsByName,
       activeSkillNames: ctx.activeSkillNames ?? fallback.activeSkillNames,
+      skillScope: ctx.skillScope ?? fallback.skillScope,
       skillAuthoringAvailable,
       fileAuthoringToolNames: ctx.fileAuthoringToolNames ?? fallback.fileAuthoringToolNames,
     },
@@ -288,7 +292,14 @@ function enrichLoadedToolsWithAgentContext({ result, req, ctx = {}, fallback = {
 
 /** Skill-related properties for ToolExecuteOptions (stable references, allocated once). */
 const skillToolDeps = {
+  getDeploymentSkillIdByName,
   getSkillByName: deploymentSkillMethods.getSkillByName,
+  checkSkillUse: createSkillUseCheck({
+    getUserPrincipals: db.getUserPrincipals,
+    hasPermission: db.hasPermission,
+    getRoleByName: db.getRoleByName,
+    getUserById: db.getUserById,
+  }),
   getAuthorSkillByName,
   createSkill: db.createSkill,
   updateSkill: db.updateSkill,
@@ -344,7 +355,12 @@ function getSkillToolDeps() {
 }
 
 function getSkillLearningDeps() {
-  return createSkillLearningDeps(db, canEditSkill);
+  return createSkillLearningDeps(db, canEditSkill, {
+    checkSkillUse: skillToolDeps.checkSkillUse,
+    canCreateSkill,
+    getDeploymentSkillIdByName,
+    skillRevisions: skillToolDeps.skillRevisions,
+  });
 }
 
 module.exports = {

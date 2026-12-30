@@ -22,14 +22,11 @@ const cookieParser = require('cookie-parser');
 const {
   logger,
   runAsSystem,
-  createRoleChangeSource,
   createSearchSourceStorage,
   createSearchOwnerReader,
   createSearchTitleReader,
   createPostgresDatabase,
 } = require('@librechat/data-schemas');
-const { CacheKeys } = require('librechat-data-provider');
-const getLogStores = require('~/cache/getLogStores');
 const mongoSanitize = require('express-mongo-sanitize');
 const {
   isEnabled,
@@ -45,7 +42,6 @@ const {
   createSecurityHeaders,
   performStartupChecks,
   handleJsonParseError,
-  initializeFileStorage,
   loadConfiguredToolApprovalHooks,
   maybeInjectQueryDevtoolsBootstrap,
   injectConfiguredFooterBootstrap,
@@ -63,14 +59,9 @@ const {
   registerShutdownTask,
   isShutdownInProgress,
   runFailureShutdown,
-  startRoleCacheInvalidation,
-  reportRoleCacheError,
-  reportRoleCacheInvalidation,
   getClusterShutdownBudgetMs,
-  registerBackgroundTaskShutdown,
   configureMessageFilterRegexValidator,
   configureFileConfigRegexEngine,
-  configureAgentEventRuntime,
   rejectClusteredAgentEvents,
   GenerationJobManager,
   checkDiscordWorkerStreams,
@@ -81,8 +72,6 @@ const {
   startMeiliRetention,
   mountProtectedSearch,
   waitForKeyvRedisClient,
-  createSdkFileHost,
-  createSdkModelHost,
   cacheConfig,
   createClusteredFileSweep,
   createRequestSanitizer,
@@ -93,7 +82,7 @@ const {
   createProductTrackingMiddleware,
   protectSearchTelemetry,
   getAgentCheckpointer,
-  parseTrustedProxyHops,
+  configureProxyTrust,
   publicPageHeaders,
   createAzureReplacer,
   installSocksProxySupport,
@@ -104,6 +93,7 @@ const initializeOAuthReconnectManager = require('./services/initializeOAuthRecon
 const { capabilityContextMiddleware } = require('./middleware/roles/capabilities');
 const createValidateImageRequest = require('./middleware/validateImageRequest');
 const { startExpiredFileSweep } = require('./services/Files/process');
+const { startRuntime } = require('./services/runtime');
 const { initializeGitHubSkillSync } = require('./services/Skills/sync');
 const { startSkillDeletionSweep } = require('./services/Skills/deletion');
 const {
@@ -133,8 +123,6 @@ const {
   recordExpiredScheduleApproval,
   initializeScheduleErasureSweep,
 } = require('./services/Schedules');
-const { configureSubagentTaskRouting } = require('./services/Endpoints/agents/subagentThreadStore');
-const { configureTitleStream } = require('./services/Endpoints/agents/titles');
 const { jwtLogin, ldapLogin, passportLogin } = require('~/strategies');
 const { updateInterfacePermissions: updateInterfacePerms } = require('@librechat/api');
 const {
@@ -172,7 +160,6 @@ const { PORT, HOST, ALLOW_SOCIAL_LOGIN, DISABLE_COMPRESSION, TRUST_PROXY } = pro
 /** Allow PORT=0 to be used for automatic free port assignment */
 const port = isNaN(Number(PORT)) ? 3080 : Number(PORT);
 const host = HOST || 'localhost';
-const trustedProxy = parseTrustedProxyHops(TRUST_PROXY);
 
 /** Number of worker processes to spawn (simulating multiple pods) */
 const workers = Number(process.env.CLUSTER_WORKERS) || 4;
@@ -527,7 +514,7 @@ if (cluster.isMaster) {
     });
 
     app.disable('x-powered-by');
-    app.set('trust proxy', trustedProxy);
+    configureProxyTrust(app, { trustProxy: TRUST_PROXY, logger });
     app.set('json replacer', createAzureReplacer(process.env));
 
     /* Registered ahead of every route so health checks carry the headers too. */
@@ -638,20 +625,7 @@ if (cluster.isMaster) {
     // it never claims, fires, advances, or infers owner death from a process-local
     // missing job, and its idempotent guard makes this safe once per worker.
     initializeScheduleErasureSweep({ idleCeilingMs });
-    registerShutdownTask(
-      'role cache invalidation',
-      await startRoleCacheInvalidation({
-        config: appConfig?.config?.roleCache,
-        cache: getLogStores(CacheKeys.ROLES),
-        open: createRoleChangeSource(mongoose),
-        onError: reportRoleCacheError,
-        onInvalidate: reportRoleCacheInvalidation,
-      }),
-      { priority: 50 },
-    );
-    app.locals.sdkFileHost = createSdkFileHost(appConfig?.endpoints?.agents?.sdkHostFiles);
-    app.locals.sdkModelHost = createSdkModelHost(appConfig?.endpoints?.agents?.sdkHostModels);
-    initializeFileStorage(appConfig);
+    await startRuntime(app, appConfig, { getBudgetMs: clusterShutdownBudgetMs });
     initializeGitHubSkillSync(appConfig);
     const skillDeletionSweep = startSkillDeletionSweep(appConfig.skillDeletion);
     registerShutdownTask('skill deletion sweep', skillDeletionSweep.stop, { phase: 'pre-drain' });
@@ -659,13 +633,6 @@ if (cluster.isMaster) {
     registerShutdownTask('artifact sweep', artifactSweep.stop, { phase: 'pre-drain' });
     // Register configured tool-approval policy hooks (mirrors the standard startup path).
     // Hooks are registered process-wide and act only in runs where approval is on.
-    await configureSubagentTaskRouting(appConfig?.endpoints?.agents?.subagentActivity);
-    configureTitleStream();
-    registerBackgroundTaskShutdown({
-      interruptGraceMs: appConfig?.endpoints?.agents?.backgroundTasks?.shutdownInterruptGraceMs,
-      getBudgetMs: clusterShutdownBudgetMs,
-    });
-    configureAgentEventRuntime(appConfig?.endpoints?.agents?.eventDriven);
     await loadConfiguredToolApprovalHooks(appConfig, {
       basePath: path.resolve(__dirname, '../..'),
     });
@@ -707,7 +674,7 @@ if (cluster.isMaster) {
         : `${clientUrl.pathname}/`;
       if (baseHref !== '/') {
         logger.info(`Setting base href to ${baseHref}`);
-        indexHTML = indexHTML.replace(/base href="\/"/, `base href="${baseHref}"`);
+        indexHTML = indexHTML.replace(/base href="\/"/, () => `base href="${baseHref}"`);
       }
     }
 

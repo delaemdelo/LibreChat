@@ -25,6 +25,7 @@ jest.mock('librechat-data-provider', () => {
       sendSlackWorkspaceTest: jest.fn(),
       removeSlackApp: jest.fn(),
       configureSlackApp: jest.fn(),
+      openSlackSetup: jest.fn(),
       getSlackWorkspaceRoutes: jest.fn(),
       getSlackWorkspaceChannels: jest.fn(),
       assignSlackWorkspaceRoute: jest.fn(),
@@ -353,6 +354,19 @@ test('with no workspace, an admin reads why and can add one', async () => {
   expect(screen.getByRole('button', { name: 'com_ui_slack_add_workspace' })).toBeEnabled();
 });
 
+test.each([
+  ['a member with a workspace to reconnect', [{ ...workspace, status: 'disconnected' as const }]],
+  ['a member whose first page holds no workspace', []],
+])('offers %s Manage, never Set up', async (_, workspaces) => {
+  mockUser = { id: 'member', tenantId: 'org-a' };
+  response = { configured: true, canManage: false, workspaces, next: 'next-page' };
+  await page(false);
+  const open = await screen.findByRole('button', { name: /com_ui_manage|com_ui_slack_setup/ });
+  /* The button waits for the first page, which is what decides its word. */
+  await waitFor(() => expect(open).toBeEnabled());
+  expect(open).toHaveAccessibleName('com_ui_manage');
+});
+
 test('a member with no workspace gets no row that leads nowhere', async () => {
   mockUser = { id: 'member', tenantId: 'org-a' };
   response = { configured: true, canManage: false, workspaces: [] };
@@ -549,6 +563,8 @@ test('Add Slack app saves a new app from its own dialog and offers it to connect
   await user.click(await screen.findByRole('button', { name: 'com_ui_slack_add_workspace' }));
   await user.click(await screen.findByRole('button', { name: 'com_ui_slack_apps_add' }));
   const form = await screen.findByRole('dialog', { name: 'com_ui_slack_apps_add' });
+  /* The create step is open, so LibreChat is told to answer Slack's address check. */
+  expect(dataService.openSlackSetup).toHaveBeenCalled();
   await user.type(within(form).getByLabelText('com_ui_slack_apps_app_id'), 'A555');
   await user.type(within(form).getByLabelText('com_ui_slack_apps_client_id'), '5.5');
   await user.type(within(form).getByLabelText('com_ui_slack_apps_client_secret'), 'secret');

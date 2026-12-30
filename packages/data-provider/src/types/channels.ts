@@ -38,15 +38,17 @@ export const SLACK_CHANNEL_BOT_EVENTS = [
 export const SLACK_CHANNEL_SESSION_EVENTS = ['agent_session_stopped'] as const;
 
 /** The bot scopes a Slack app needs under the deployment's native-sessions setting. */
-export function slackBotScopes(nativeSessions: boolean): string[] {
-  return nativeSessions
-    ? [...SLACK_CHANNEL_BOT_SCOPES, ...SLACK_CHANNEL_SESSION_SCOPES]
-    : [...SLACK_CHANNEL_BOT_SCOPES];
+export function slackBotScopes(nativeSessions: boolean, requireEmail = false): string[] {
+  return [
+    ...SLACK_CHANNEL_BOT_SCOPES,
+    ...(requireEmail ? ['users:read.email'] : []),
+    ...(nativeSessions ? SLACK_CHANNEL_SESSION_SCOPES : []),
+  ];
 }
 
 /** The bot scopes a shared workspace installation needs: a dedicated app's, plus the picker's. */
-export function slackWorkspaceBotScopes(nativeSessions: boolean): string[] {
-  return [...slackBotScopes(nativeSessions), ...SLACK_WORKSPACE_PICKER_SCOPES];
+export function slackWorkspaceBotScopes(nativeSessions: boolean, requireEmail = false): string[] {
+  return [...slackBotScopes(nativeSessions, requireEmail), ...SLACK_WORKSPACE_PICKER_SCOPES];
 }
 
 /** The bot events a Slack app subscribes to under the deployment's native-sessions setting. */
@@ -226,6 +228,8 @@ export interface SlackWorkspaceStatus {
 export interface SlackWorkspaceDetail {
   configured: boolean;
   canManage: boolean;
+  /** Whether this person may change who manages the bot; an older server does not say. */
+  canShare?: boolean;
   workspace: SlackWorkspace;
   /** Whether a gateway checked in recently; only present for a configured deployment. */
   gatewaySeen?: boolean;
@@ -335,8 +339,13 @@ export interface SharedSlackSignedRequest {
   addressCheck: boolean;
 }
 
-/** `appId` is absent when two saved apps hold the same secret, so neither can be told apart. */
-export type SharedSlackSigner = { signed: false } | { signed: true; appId?: string };
+/**
+ * `appId` is absent when two saved apps hold the same secret, so neither can be told apart. `held`
+ * answers a gateway that asked: an app is being created, so answer its address check unchecked.
+ */
+export type SharedSlackSigner =
+  | { signed: false; held?: boolean }
+  | { signed: true; appId?: string };
 
 export type SharedSlackRoute =
   | { kind: 'bound'; tenantId: string; workspaceId: string; channelId: string }
@@ -598,6 +607,7 @@ export interface SlackHomeThread {
 
 /** Gateway projection for Slack App Home (`views.publish`) and Messages tab starter refresh. */
 export interface SlackHomeSnapshot {
+  missingAgent?: boolean;
   linked: boolean;
   accountLabel?: string;
   /** Returned only by workspace-scoped home lookups so the gateway can call `views.publish`. */
@@ -619,6 +629,7 @@ export type SlackAgentSwitchResult =
     }
   | {
       ok: false;
+      missingAgent?: boolean;
       error: 'unlinked' | 'not_found' | 'ambiguous' | 'unauthorized' | 'single_agent';
       agents?: SlackHomeAgent[];
     };

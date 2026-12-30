@@ -35,6 +35,49 @@ if (drainMs > 0) {
   };
 }
 
+/** Holds every run just before it starts, once the file is there, and counts them in it. */
+if (process.env.GOLDEN_HOLDS === 'true') {
+  const { GenerationJobManager } = require('@librechat/api');
+  const hold = path.join(process.env.GOLDEN_HOME, 'hold');
+  for (const name of ['beginProviderExecution', 'beginFencedChatProvider']) {
+    const start = GenerationJobManager[name].bind(GenerationJobManager);
+    GenerationJobManager[name] = async (...args) => {
+      if (!fs.existsSync(hold)) return start(...args);
+      fs.appendFileSync(hold, '.');
+      return new Promise(() => {});
+    };
+  }
+}
+
+/**
+ * With a process of its own, what a run told before a browser joined it reaches that browser as one
+ * summary, so its form depends on timing. Here a followed run tells nothing until it is joined.
+ */
+const provider = process.env.GOLDEN_JOINS;
+if (provider) {
+  const { GenerationJobManager } = require('@librechat/api');
+  const wrap = (name, around) => {
+    const call = GenerationJobManager[name].bind(GenerationJobManager);
+    GenerationJobManager[name] = (...args) => around(() => call(...args), ...args);
+  };
+  if (isHost) {
+    const runs = new Map();
+    wrap('emitChunk', (emit, conversation, _event, options) => {
+      const run = `${conversation} ${options?.expectedCreatedAt}`;
+      if (!runs.has(run)) runs.set(run, fetch(`${provider}/followed`));
+      return runs.get(run).then(emit);
+    });
+  } else {
+    for (const name of ['subscribe', 'subscribeWithResume']) {
+      wrap(name, async (join) => {
+        const joined = await join();
+        await fetch(`${provider}/joined`);
+        return joined;
+      });
+    }
+  }
+}
+
 /** What a server under load may do at any time: it lets go of the parts of a run that goes on. */
 if (process.env.GOLDEN_FORGETS === 'true') {
   const { deref } = WeakRef.prototype;
@@ -43,6 +86,22 @@ if (process.env.GOLDEN_FORGETS === 'true') {
     /* The running answer itself, and the graph that wrote it. */
     const isLost = Array.isArray(held) || typeof held?.getContentParts === 'function';
     return isLost ? undefined : held;
+  };
+}
+
+/** The process of another release: the version of every hand-over is one it does not know. */
+if (process.env.GOLDEN_OUTDATED === 'true') {
+  const api = require('@librechat/api');
+  const { createRunIntake } = api;
+  api.createRunIntake = (dependencies) => {
+    const intake = createRunIntake(dependencies);
+    return (protocol) => {
+      const receive = intake(protocol);
+      return (req, res, next) => {
+        req.body.version = 1000;
+        return receive(req, res, next);
+      };
+    };
   };
 }
 

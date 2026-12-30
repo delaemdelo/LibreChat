@@ -7,7 +7,7 @@ import type { AxiosInstance } from 'axios';
 import type { ReadStream } from 'node:fs';
 import type { FileStorageUploadObserver } from '../operations';
 import type { RagTokenSigner } from '~/crypto/jwt';
-import { dispatchFileStorageOperation } from '../dispatch';
+import { dispatchFileStorageOperation, isUndispatchedRequestError } from '../dispatch';
 import { isStorageRefusalStatus } from '../operations';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { RagEmbeddingError } from './errors';
@@ -82,7 +82,7 @@ function confirmEmbedding(data: unknown, fileId: string): void {
       data.error.code === 'RAG_EMBEDDING_REFUSED' &&
       data.error.side_effects === 'none'
     ) {
-      throw new RagEmbeddingError('RAG_EMBEDDING_REFUSED');
+      throw new RagEmbeddingError('RAG_EMBEDDING_REFUSED', { fileRefused: true });
     }
     if (
       data.status === true &&
@@ -92,9 +92,15 @@ function confirmEmbedding(data: unknown, fileId: string): void {
     ) {
       return;
     }
+    if (data.status === false && data.file_id === fileId) {
+      throw new RagEmbeddingError('RAG_EMBEDDING_OUTCOME_UNKNOWN', { answered: true });
+    }
   }
   throw new RagEmbeddingError('RAG_EMBEDDING_OUTCOME_UNKNOWN');
 }
+
+/** Refusal statuses about the file sent. The others concern access, routing or load. */
+const FILE_REFUSAL_STATUSES = new Set<unknown>([400, 413, 415, 422]);
 
 /**
  * `/embed` answers with these statuses while it checks or reads the file, before it writes any
@@ -103,6 +109,7 @@ function confirmEmbedding(data: unknown, fileId: string): void {
 function httpFailure(status: unknown): RagEmbeddingError {
   return new RagEmbeddingError(
     isStorageRefusalStatus(status) ? 'RAG_EMBEDDING_REFUSED' : 'RAG_EMBEDDING_OUTCOME_UNKNOWN',
+    { fileRefused: FILE_REFUSAL_STATUSES.has(status) },
   );
 }
 
@@ -164,7 +171,11 @@ export function createVectorFileUploader({
         } catch (error) {
           logger.error('[uploadVectors] Embedding was not confirmed', getSafeErrorMetadata(error));
           // Upstream errors can contain document text, credentials or SQL, including in causes.
-          throw error instanceof RagEmbeddingError ? error : httpFailure(getResponseStatus(error));
+          if (error instanceof RagEmbeddingError) throw error;
+          if (isUndispatchedRequestError(error)) {
+            throw new RagEmbeddingError('RAG_EMBEDDING_REFUSED');
+          }
+          throw httpFailure(getResponseStatus(error));
         }
       });
     } catch (error) {

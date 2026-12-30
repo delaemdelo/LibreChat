@@ -26,6 +26,7 @@ import type {
   IScheduleRun,
   IScheduleRunDocument,
   PendingMissedRun,
+  PassedOccurrence,
   ScheduleMCPWait,
 } from '~/types/schedule';
 import type { TriggerRunReservation, TriggerRunClaim, ScheduleRunRef } from '~/types/triggerRun';
@@ -68,6 +69,8 @@ const LEASE_SKEW_MARGIN_MS = 30_000;
 const COUNTED_FOR_WINDOW = 64;
 /** Missed occurrences a schedule holds while their run rows cannot be written. */
 const PENDING_MISSED_WINDOW = 20;
+/** Stretches of waiting a schedule keeps: each one after the first took a server being away. */
+const CAPACITY_WAIT_WINDOW = 4;
 
 /** Card statuses that represent a SETTLED occurrence — everything except the pause. */
 const TERMINAL_CARD_STATUSES = [
@@ -158,7 +161,13 @@ export interface RecordRunOutcomeParams {
   scheduledFor: Date;
   status: Extract<
     ScheduleRunStatus,
-    'success' | 'error' | 'requires_action' | 'interrupted' | 'skipped_balance' | 'skipped_overlap'
+    | 'success'
+    | 'error'
+    | 'missed'
+    | 'requires_action'
+    | 'interrupted'
+    | 'skipped_balance'
+    | 'skipped_overlap'
   >;
   conversationId?: string;
   checkpointNamespace?: string;
@@ -377,12 +386,12 @@ export type ScheduleMethods = {
     expectedClaimToken?: string,
     missed?: PendingMissedRun,
   ) => Promise<boolean>;
-  markCapacityFull: (at: Date, ids?: string[]) => Promise<void>;
+  markCapacityFull: (at: Date, continuing: Date, ids?: string[]) => Promise<void>;
   recordPendingMissed: (id: string) => Promise<void>;
-  /** Puts on record the occurrences that fell due while an earlier one waited for a place. */
+  /** Puts on record the occurrences passed over when a late one started. */
   recordPassedOver: (
     schedule: Pick<ISchedule, 'id' | 'user' | 'tenantId' | 'configRevision'>,
-    occurrences: readonly Date[],
+    occurrences: readonly PassedOccurrence[],
   ) => Promise<void>;
   getSchedulesWithPendingMissed: (limit: number) => Promise<string[]>;
   disableSchedule: (
@@ -2105,11 +2114,25 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
     return (result.matchedCount ?? 0) > 0;
   }
 
-  /** Notes that due occurrences found no free run place: every due one, or those named. */
-  async function markCapacityFull(at: Date, ids?: string[]): Promise<void> {
+  /**
+   * Notes that due occurrences found no free run place: every due one, or those named. A sighting
+   * extends the stretch of waiting that reached `continuing`, and without one begins another.
+   */
+  async function markCapacityFull(at: Date, continuing: Date, ids?: string[]): Promise<void> {
+    const due = { enabled: true, nextRunAt: { $lte: at }, ...(ids && { id: { $in: ids } }) };
+    const going = { $elemMatch: { to: { $gte: continuing } } };
+    // Looking for the stretch and beginning it are one write, so a second server cannot begin it again.
     await Schedule().updateMany(
-      { enabled: true, nextRunAt: { $lte: at }, ...(ids && { id: { $in: ids } }) },
-      { $set: { capacityFullAt: at } },
+      { ...due, capacityWaits: { $not: going } },
+      {
+        $max: { capacityFullAt: at },
+        $push: { capacityWaits: { $each: [{ from: at, to: at }], $slice: -CAPACITY_WAIT_WINDOW } },
+      },
+      { timestamps: false },
+    );
+    await Schedule().updateMany(
+      { ...due, capacityWaits: going },
+      { $max: { capacityFullAt: at, 'capacityWaits.$.to': at } },
       { timestamps: false },
     );
   }
@@ -2167,21 +2190,22 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
   }
 
   /**
-   * Written settled, and past the schedule's card and streaks: the occurrence that waited is
-   * the one whose result those show, and it ends after these fell due.
+   * Written settled, and past the schedule's card and streaks: the late occurrence that started
+   * is the one whose result those show, and it ends after these fell due. One that nothing
+   * started in time is a missed run; one behind a waiting run is a skipped one.
    */
   async function recordPassedOver(
     { id, user, tenantId, configRevision }: Parameters<ScheduleMethods['recordPassedOver']>[0],
-    occurrences: readonly Date[],
+    occurrences: readonly PassedOccurrence[],
   ): Promise<void> {
-    for (const scheduledFor of occurrences) {
+    for (const { scheduledFor, reason } of occurrences) {
       await insertScheduleRun({
         scheduleId: id,
         scheduledFor,
         user,
         tenantId,
-        status: 'skipped_overlap',
-        error: 'previous_waiting',
+        status: reason === 'previous_waiting' ? 'skipped_overlap' : 'missed',
+        error: reason,
         firedAt: scheduledFor,
         settledAt: new Date(),
         bookkept: true,
@@ -2191,8 +2215,8 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
     if ((await Schedule().exists({ id, deleting: { $ne: true } })) == null) {
       await ScheduleRun().deleteMany({
         scheduleId: id,
-        scheduledFor: { $in: [...occurrences] },
-        status: 'skipped_overlap',
+        scheduledFor: { $in: occurrences.map(({ scheduledFor }) => scheduledFor) },
+        status: { $in: ['skipped_overlap', 'missed'] },
       });
     }
   }
@@ -2666,7 +2690,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
       );
     }
     // Before the policy below: a schedule whose last run failed is over, not switched off.
-    await finishSchedule(params.scheduleId);
+    await finishSchedule(params.scheduleId, params.status === 'missed' ? 'missed' : undefined);
     // Auto-disable is a POLICY re-evaluated on EVERY call (idempotent), NOT gated
     // on the count guard — so if a crash landed the $inc but not the disable, the
     // reconciler's replay still disables. Reads current state after the count.
@@ -3091,6 +3115,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
             'success',
             'error',
             'interrupted',
+            'missed',
             'skipped_balance',
             'skipped_overlap',
             'skipped_mcp',
@@ -3259,7 +3284,9 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
       .find(filter)
       .sort({ firedAt: -1, _id: -1 })
       .limit(page.limit)
-      .select('scheduleId scheduledFor firedAt status error abortSource conversationId durationMs')
+      .select(
+        'scheduleId scheduledFor firedAt status error abortSource conversationId durationMs deliveryKey',
+      )
       .lean<IScheduleRun[]>();
   }
 
@@ -3540,18 +3567,20 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
         { $or: [{ leaseUntil: { $exists: false } }, { leaseUntil: { $lte: now } }] },
       ],
     };
-    const row = await Schedule().findOne(over).select('claimToken').lean<ISchedule>();
+    const row = await Schedule().findOne(over).select('claimToken cadence').lean<ISchedule>();
     if (
       row == null ||
       (await ScheduleRun().exists({ scheduleId: id, status: { $in: ACTIVE_RUN_STATUSES } }))
     ) {
       return false;
     }
+    /** A repeating schedule that is over had its runs, whatever became of the last one. */
+    const only = reason && row.cadence != null && 'at' in row.cadence;
     const result = await Schedule().updateOne(
       // A run that began since the read above has rotated the token.
       { ...over, claimToken: row.claimToken ?? { $exists: false } },
       {
-        $set: { enabled: false, finishedAt: now, ...(reason && { disabledReason: reason }) },
+        $set: { enabled: false, finishedAt: now, ...(only && { disabledReason: reason }) },
         $unset: { slot: 1, 'origin.place': 1, nextRunAt: 1, leaseUntil: 1, leaseBy: 1 },
       },
     );

@@ -3,6 +3,7 @@ import {
   Permissions,
   grantLifetime,
   PermissionTypes,
+  hasNothingToGrant,
   readScheduleMCPOutcomes,
   subscriptionShape,
   canRunSubscriptionManually,
@@ -14,6 +15,7 @@ import type {
   OwnedRunGrant,
   TriggerRunGeneration,
   RunGrantStorage,
+  AgentGraphNode,
   RecordedRunRef,
   Subscriptions,
   TriggerRuns,
@@ -30,6 +32,7 @@ import type {
   Connection,
   ScheduleRunStatus,
   SubscriptionGrantStates,
+  WatchHold,
 } from 'librechat-data-provider';
 import type {
   RunGrantExecution,
@@ -47,8 +50,10 @@ import type { ExecutionContext } from '~/agents/authority/context';
 import type { RunGrantService } from '~/agents/authority/service';
 import type { RunGrantOfferDeps } from '~/agents/authority/offer';
 import type { CheckAccessParams } from '~/middleware/access';
+import type { GroupDeps } from '~/agents/authority/groups';
 import type { createManualCapSettlement } from './manual';
 import type { EventRow } from '~/agents/host/context';
+import type { ParsedServerConfig } from '~/mcp/types';
 import type { AgentAccess } from '~/schedules/access';
 import type { GrantRenewal } from '~/auth/renewal';
 import type { RunSettings } from './settings';
@@ -75,16 +80,21 @@ import { generationBusy } from '~/agents/triggers/bindingResolver';
 import { RunGrantPolicyError } from '~/agents/authority/policy';
 import { createPreflight } from '~/agents/authority/preflight';
 import { createRunGrantOffer } from '~/agents/authority/offer';
+import { LIST_TIMEOUT_MS } from '~/agents/authority/groups';
 import { createReadyCache } from '~/agents/authority/ready';
 import { getAppConfigOptionsFromUser } from '~/app/service';
 import { manualIdentity, manualRevision } from './manual';
+import { createDeadlineAbortSignal } from '~/mcp/utils';
 import { getA2AFailureCode } from '~/agents/a2a/errors';
+import { lostAccess } from '~/agents/triggers/refused';
+import { AGENT_GONE } from '~/agents/authority/settle';
 import { getRunSecrets } from '~/agents/host/context';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { mapWithConcurrency } from '~/utils/promise';
 import { isTriggered } from '~/agents/chat/origin';
 import { checkAccess } from '~/middleware/access';
 import { matchesWatchRevision } from './controls';
+import { detachOnAbort } from '~/utils/promises';
 import { fromRow, recordOf, toRow } from './row';
 import { runSettings } from './settings';
 import { describe } from './providers';
@@ -128,7 +138,7 @@ function once<Args extends unknown[], T>(
  * nothing withheld from it either, so a grant it lacks is not something to look into.
  */
 function shownState({ state, offer, targets, tools }: RunGrantView): RunGrantView['state'] {
-  const bare = targets.length === 0 && tools.offered.length === 0 && !tools.servers?.length;
+  const bare = hasNothingToGrant({ targets, tools });
   // Without an offer nothing could be read, which is not the same as nothing to allow.
   const ended = state === 'missing' || state === 'expired' || state === 'revoked';
   return bare && (ended || (state === 'changed' && offer != null)) ? 'unsupported' : state;
@@ -175,13 +185,10 @@ export type SubscriptionPreflight = (
   options: Omit<PreflightOptions<SubscriptionIdentity>, 'identity'> & { subscriptionId: string },
 ) => Promise<ScheduleMCPOutcome[]>;
 
-/** The codes of a chat route's refusal that named none itself, as its access checks do. */
-const UNNAMED_REFUSALS: readonly string[] = ['FIRE_REJECTED', 'CONTINUE_REJECTED'];
-
 type StartFailure = Pick<AgentTriggerDeliveryFailure, 'code' | 'status'>;
 interface Unrun {
   status: 'refused' | 'missed';
-  error: RunRefusalCode | 'not_started' | 'no_capacity';
+  error: RunRefusalCode | WatchHold | 'not_started' | 'no_capacity';
 }
 
 /** What the row says of an event whose delivery failed for good, by the delivery's code. */
@@ -194,6 +201,10 @@ const UNRUN: Readonly<Record<string, Unrun>> = {
   WATCH_GONE: { status: 'refused', error: 'binding_mismatch' },
   WATCH_STALE: { status: 'refused', error: 'changed' },
   WATCH_NOT_ALLOWED: { status: 'refused', error: 'binding_mismatch' },
+  WATCH_ACCESS_LOST: { status: 'refused', error: 'access_lost' },
+  WATCH_ACCOUNT_UNLINKED: { status: 'refused', error: 'account_unlinked' },
+  WATCH_ACCOUNT_UNSET: { status: 'refused', error: 'account_unset' },
+  WATCH_STOPPED: { status: 'refused', error: 'stopped' },
 };
 
 /** What a row says of an event that got no run. */
@@ -205,10 +216,9 @@ const NO_RUN: ReadonlySet<ScheduleRunStatus> = new Set([
   'missed',
 ]);
 
-function unrunOf({ code, status }: StartFailure): Unrun {
-  if (UNRUN[code] != null) return UNRUN[code];
-  const denied = UNNAMED_REFUSALS.includes(code) && (status === 403 || status === 404);
-  return { status: 'refused', error: denied ? 'rbac_denied' : 'not_started' };
+function unrunOf(failure: StartFailure): Unrun {
+  if (UNRUN[failure.code] != null) return UNRUN[failure.code];
+  return { status: 'refused', error: lostAccess(failure) ? 'rbac_denied' : 'not_started' };
 }
 
 /** The grant failure each refusal by the run record reads as to the run host. */
@@ -284,6 +294,7 @@ function counted(status: string): { failed: boolean } | undefined {
  * the row is read by the owner, and an error's own words may carry what it was given.
  */
 const REASONS: Readonly<Record<string, string>> = {
+  [AGENT_GONE]: 'rbac_denied',
   'Scheduled run was stopped': 'stopped',
   'Scheduled run was interrupted before completion': 'preempted',
   'Scheduled run reached its tool call limit before completion': 'step_limit',
@@ -499,6 +510,11 @@ export function createSubscriptionHost(deps: {
   getMaxLifetimeHours?: (user: IUser) => Promise<number>;
   /** The owner and whether they may run the agent are supplied by this host. */
   enrollment: Omit<RunGrantOfferDeps, 'findUser' | 'canUseRoot' | 'canUseMCP'>;
+  /**
+   * What lists the tools of a server and the owner's skills, so that a grant names each of
+   * them. Absent, an agent's selection of a whole server or of its skills is one item.
+   */
+  groups?: GroupDeps;
   /** What checking that the servers a run needs are ready reads and connects with. */
   readiness?: Omit<PreflightDeps<SubscriptionIdentity>, 'execution'>;
   /**
@@ -560,6 +576,7 @@ export function createSubscriptionHost(deps: {
    */
   const createService = (
     source: Pick<RunGrantOfferDeps, 'findUser' | 'getAppConfig'>,
+    groups?: GroupDeps,
     batch?: { storage: RunGrantStorage<SubscriptionIdentity> },
   ) => {
     const agentOf = (identity: SubscriptionIdentity): string =>
@@ -576,12 +593,13 @@ export function createSubscriptionHost(deps: {
     // each by, and one that is allowed is called as the owner's own use would call it.
     const offer = createRunGrantOffer<SubscriptionIdentity>(
       { ...deps.enrollment, ...source, canUseRoot: mayUseAgent, canUseMCP: mayUseMCP },
-      { resources: () => undefined, otherTools: 'offer' },
+      { resources: () => undefined, otherTools: 'offer', groups },
     );
     // What is offered depends on the owner and the agent alone, never on the subscription.
     const targets = batch ? once(offer.targets, agentOf) : offer.targets;
     const tools = batch ? once(offer.tools, agentOf) : offer.tools;
     const servers = batch ? once(offer.servers, agentOf) : offer.servers;
+    const resolveGroups = batch ? once(offer.groups, agentOf) : offer.groups;
     return createRunGrantService<SubscriptionIdentity>({
       storage: batch?.storage ?? deps.storage,
       // A subscription always needs its grant, from the moment it is created.
@@ -613,6 +631,7 @@ export function createSubscriptionHost(deps: {
       resolveEnrollment: targets,
       resolveTools: tools,
       resolveServers: servers,
+      resolveGroups,
       // A run that asks its owner first waits for them as a schedule's does, so a tool to ask
       // about is offered only where the deployment can hold that wait.
       canPause: async (identity) => {
@@ -624,17 +643,22 @@ export function createSubscriptionHost(deps: {
       listed: true,
     });
   };
-  const service = createService({
-    findUser: deps.findUser,
-    getAppConfig: deps.enrollment.getAppConfig,
-  });
+  const service = createService(
+    { findUser: deps.findUser, getAppConfig: deps.enrollment.getAppConfig },
+    deps.groups,
+  );
 
   /**
    * Every grant of the owner is read at once, the owner once, and each agent's access and
    * offer once however many of the owner's subscriptions run it. What the service answers for
-   * each grant is what `service` would for it alone.
+   * each grant is what `service` would for it alone. Without `groups`, no server and no skill
+   * is listed: enough to judge a grant, not to say what its owner could choose.
    */
-  const batchService = (owned: readonly OwnedRunGrant[], user: IUser | null) => {
+  const batchService = (
+    owned: readonly OwnedRunGrant[],
+    user: IUser | null,
+    groups?: GroupDeps,
+  ) => {
     const snapshots = new Map(
       owned.map(({ identity, snapshot }) => [identity.subscriptionId, snapshot]),
     );
@@ -643,6 +667,7 @@ export function createSubscriptionHost(deps: {
         findUser: async () => user,
         getAppConfig: once(deps.enrollment.getAppConfig, (options) => JSON.stringify(options)),
       },
+      groups,
       {
         storage: {
           ...deps.storage,
@@ -657,7 +682,23 @@ export function createSubscriptionHost(deps: {
       deps.storage.readOwnedRunGrants(owner),
       loadOwner(owner),
     ]);
-    const batch = batchService(owned, user);
+    const { groups } = deps;
+    // A list says how each grant stands, which no server has to be asked for.
+    const batch = batchService(
+      owned,
+      user,
+      groups && {
+        listSkills: once(
+          // Nor is any skill shown there, so none a grant still holds has to be named.
+          async (user: IUser, agents: readonly AgentGraphNode[]) => ({
+            ...(await groups.listSkills(user, agents)),
+            name: undefined,
+          }),
+          (_user: IUser, agents: readonly AgentGraphNode[]) =>
+            JSON.stringify(agents.map(({ id }) => id)),
+        ),
+      },
+    );
     const states: SubscriptionGrantStates['states'] = {};
     const ends: Record<string, number> = {};
     const given: Record<string, number> = {};
@@ -688,6 +729,7 @@ export function createSubscriptionHost(deps: {
     );
     // Most people who sign in have none, and then nothing more is read.
     if (held.length === 0) return;
+    // What a server or the skills have now changes nothing here: only the end of a grant moves.
     const batch = batchService(held, await loadOwner(owner));
     await mapWithConcurrency(held, concurrency, async ({ identity }) => {
       if (signal.aborted) return;
@@ -748,6 +790,25 @@ export function createSubscriptionHost(deps: {
     coversTools: true,
     // And with no grant, nothing a grant could list is loaded at all.
     scoped: true,
+    // It names each tool and skill, for an agent that selects them as a whole too.
+    singles: {
+      serverNames: async (identity, signal) => {
+        const user = await loadOwner(identity);
+        if (!user) return [];
+        const config = await deps.enrollment.getAppConfig({
+          ...getAppConfigOptionsFromUser(user),
+          failClosed: true,
+        });
+        // Only the names are read, so nothing the operator wrote has to be inspected.
+        const raw = (config?.mcpConfig ?? {}) as Record<string, ParsedServerConfig>;
+        const { discoveryTimeoutMs = LIST_TIMEOUT_MS } = config?.mcpSettings?.catalogRecovery ?? {};
+        const servers = await detachOnAbort(
+          deps.enrollment.getServers(user, raw),
+          createDeadlineAbortSignal(Date.now() + discoveryTimeoutMs, signal),
+        );
+        return Object.keys(servers);
+      },
+    },
     // A background task's completion turn finds the subscription by the trigger the task kept.
     detaches: true,
     wording: SUBSCRIPTION_WORDING,
@@ -1231,7 +1292,9 @@ export function createSubscriptionHost(deps: {
     };
     const manual = envelope.event.type === MANUAL_SUBSCRIPTION_EVENT;
     const outcome = unrunOf(failure);
-    const unrun = await recordUnrun(ref, subscription, manual ? undefined : payload, outcome);
+    // Neither a manual start nor what a Stop covers has anyone waiting for an answer.
+    const unheard = manual || outcome.error === 'stopped';
+    const unrun = await recordUnrun(ref, subscription, unheard ? undefined : payload, outcome);
     const conversationId = envelope.mode === 'fire' ? envelope.run?.conversationId : undefined;
     if (conversationId == null) return;
     // A row from before may say so as well, as for an event over its trigger's hourly limit.

@@ -1,4 +1,6 @@
 export * from './principal';
+export * from './mongoUri';
+export { storedAttachmentKey } from './attachments';
 export * from './string';
 export * from './search';
 export * from './tempChatRetention';

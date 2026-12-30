@@ -2,14 +2,15 @@ import {
   Constants,
   ContentTypes,
   A2A_STEP_TOOL,
+  RetentionMode,
   isFailurePart,
+  isRetiredEndpoint,
   isFailedToolOutput,
+  PRIVATE_TEXT_MARKER,
+  coveredByCompaction,
   backgroundResultMetadata,
   HITL_MESSAGE_FILTER_FIELDS,
-  coveredByCompaction,
-  isRetiredEndpoint,
   isForcedTemporaryRetention,
-  RetentionMode,
 } from 'librechat-data-provider';
 import type {
   ClientSession,
@@ -20,7 +21,11 @@ import type {
   Types,
   UpdateQuery,
 } from 'mongoose';
-import type { ToolRating, UserSubmittedMessageFieldPath } from 'librechat-data-provider';
+import type {
+  PluginNote,
+  ToolRating,
+  UserSubmittedMessageFieldPath,
+} from 'librechat-data-provider';
 import type { SearchParams } from 'meilisearch';
 import type {
   PlaygroundHistory,
@@ -28,7 +33,7 @@ import type {
   PublicationView,
   RowWitness,
 } from './playgroundHistory';
-import type { AppConfig, IContextEntry, IConversation, IMessage } from '~/types';
+import type { AppConfig, FilePlace, IContextEntry, IConversation, IMessage } from '~/types';
 import type { SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
 import type { ISubagentContentChunk } from '~/models/subagentContent';
 import type { CheckpointReservation } from './checkpointPublication';
@@ -60,6 +65,7 @@ import { keepMarkup, mentionedMarkup } from './exhibit/markup';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { holdFiles, holdRows, holdScope } from './fileHolds';
 import { shortenStoredErrors } from '~/utils/requestErrors';
+import { storedAttachmentKey } from '~/utils/attachments';
 import { createConversationRetention } from './retention';
 import { hideTrashedMessageFiles } from './messageFiles';
 import { CLIENT_MESSAGE_SELECT } from './messageSelect';
@@ -71,10 +77,12 @@ import { missingDefaults } from '~/utils/defaults';
 import { createAclEntryMethods } from './aclEntry';
 import { durableWrite } from '~/utils/durability';
 import { historyLeaseKey } from '~/utils/lease';
+import { readNamedFiles } from './namedFiles';
 import logger from '~/config/winston';
 
 /** Simple UUID v4 regex to replace zod validation */
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const wholeMarker = new RegExp(`^${PRIVATE_TEXT_MARKER}$`);
 const HISTORY_BATCH_SIZE = 10_000;
 const MAX_STORED_USER_SUBMITTED_PATHS = 256;
 const MAX_NORMALIZED_USER_SUBMITTED_PATHS = MAX_STORED_USER_SUBMITTED_PATHS + 1;
@@ -369,6 +377,15 @@ function inspectContent(content: IMessage['content']) {
   return { paths, failed };
 }
 
+/** The stored attachments plus each added one they do not hold. */
+function addAttachments(stored: unknown[] | null | undefined, added: unknown[]): unknown[] {
+  const held = new Set((stored ?? []).map(storedAttachmentKey));
+  return [
+    ...(stored ?? []),
+    ...added.filter((attachment) => !held.has(storedAttachmentKey(attachment))),
+  ];
+}
+
 /** Mongoose omits undefined $set values. Strip identity/version inputs before any sizing callback. */
 function sanitizeMessageUpdate(update: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
@@ -481,6 +498,7 @@ async function findOneAndMergeMessageProvenance(
     privateMessagePaths?: string;
     incomingProviderItems?: Record<string, unknown>;
     unsetProviderItems?: boolean;
+    appended?: unknown[];
     onWrite?: (inserted: boolean, id: unknown) => void;
     claimWrite?: () => Promise<void>;
   },
@@ -551,6 +569,9 @@ async function findOneAndMergeMessageProvenance(
       ...safeUpdate,
       ...provenance,
       ...(mergedProviderItems != null && { providerItems: mergedProviderItems }),
+      ...(options.appended && {
+        attachments: addAttachments(current?.attachments, options.appended),
+      }),
     };
     const admittedUpdate = options.prepareAppUpdate
       ? await options.prepareAppUpdate(current, nextUpdate)
@@ -919,6 +940,9 @@ export interface PrivateTextRead {
 
 interface MessageSaveMetadata {
   responseFileReplay?: string;
+  /** Stored files that a message of an API request names. Those that its sender owns are saved as
+   *  the `files` of the message. */
+  namedFiles?: readonly FilePlace[];
   chatCompletionReceipt?: Record<string, unknown>;
   chatPublicationRow?: string;
   /** A filled `chatPublicationRow` gets no `expiredAt` field unless retention sets one. */
@@ -936,6 +960,9 @@ interface MessageSaveMetadata {
   createdAtOnInsert?: Date;
   /** Context changes announced with this user message; the only way to write them. */
   contextUpdates?: IContextEntry[];
+  /** `params.attachments` are added to the stored ones instead of replacing them, for a caller
+   *  that could not read what is stored. */
+  appendAttachments?: boolean;
 }
 
 export interface MessageMethods {
@@ -1160,6 +1187,15 @@ export interface MessageMethods {
     kind: 'manual' | 'wakeup';
     claimId: string;
   }): Promise<boolean>;
+  /** Adds text of plugins to a stored message of a person. False where there is no such message. */
+  addPluginNotes(params: {
+    user: string;
+    conversationId: string;
+    messageId: string;
+    notes: readonly PluginNote[];
+  }): Promise<boolean>;
+  /** What plugins said as the chat started. */
+  findStartNotes(user: string, conversationId: string): Promise<PluginNote[]>;
   updateMessage(
     userId: string,
     message: Partial<IMessage> & { newMessageId?: string },
@@ -1452,6 +1488,7 @@ export function createMessageMethods(
       unsetProviderItems?: boolean;
       timestamps?: boolean;
       materializing?: boolean;
+      appended?: unknown[];
       onWrite?: (inserted: boolean, id: unknown) => void;
       claimWrite?: () => Promise<void>;
     },
@@ -1468,6 +1505,7 @@ export function createMessageMethods(
       ? await Message.findOne(identity).session(deps.saveSession).select('attachments').lean()
       : null;
     if (
+      options.appended == null &&
       !hasBoundAppSnapshots(update.attachments) &&
       !hasBoundAppSnapshots(existingApps?.attachments) &&
       options.incomingProviderItems == null &&
@@ -1740,6 +1778,11 @@ export function createMessageMethods(
         update.expiredAt = null;
       }
 
+      if (metadata?.namedFiles?.length && params.isCreatedByUser === true) {
+        const files = await readNamedFiles(mongoose, metadata.namedFiles, holdScope(userId));
+        if (files.length) update.files = files;
+      }
+
       /** Uploads this message references are made safe before it is saved, so a file sweep that
        *  already read one cannot delete it afterwards. A save that names no deadline writes a row
        *  that never ends, or leaves a stored one in place, and is held as one that never ends. */
@@ -1907,6 +1950,11 @@ export function createMessageMethods(
         identity.unfinished = true;
       }
       const fencedTarget = target && fence ? { generationWriteEpoch: fence.epoch } : {};
+      let appended: unknown[] | undefined;
+      if (metadata?.appendAttachments && Array.isArray(update.attachments)) {
+        appended = update.attachments;
+        delete update.attachments;
+      }
       const write = (filter: QueryFilter<IMessage>, fresh = false) =>
         writeMessage(
           filter,
@@ -1928,6 +1976,7 @@ export function createMessageMethods(
             materializing: fresh,
             unsetExpiry: fresh && unsetExpiry,
             claimWrite,
+            appended,
             stampModelOutputOnInsert: !target && !reservation && stampModelOutputOnInsert,
             unsetContextMeta,
             retentionOnInsert: target || reservation ? undefined : retentionOnInsert,
@@ -2099,7 +2148,7 @@ export function createMessageMethods(
       const scopes = claim
         ? new Map<string, { user: string; conversationId: string; retention: boolean }>()
         : undefined;
-      const bulkOps = messages.map((message) => {
+      const bulkOps = messages.map((message, index) => {
         const { user, conversationId } = message;
         if (scopes) {
           if (
@@ -2138,9 +2187,7 @@ export function createMessageMethods(
           typeof text === 'string'
         ) {
           normalizedMessage.privateTextTokens = tokens.filter(
-            (token) =>
-              /^\[(?:EMAIL|PHONE|NAME|CREDENTIAL|CUSTOM)_\d+_[a-f0-9]{32}\]$/.test(token) &&
-              text.includes(token),
+            (token) => wholeMarker.test(token) && text.includes(token),
           );
         }
         const submittedProvenance = capNormalizedProvenance(
@@ -2162,6 +2209,7 @@ export function createMessageMethods(
           normalizedMessage.isUserSubmitted = true;
         }
         return {
+          index,
           updateOne: {
             filter: {
               messageId: message.messageId,
@@ -2299,7 +2347,7 @@ export function createMessageMethods(
           onWrite: (inserted, id) => {
             if (inserted) {
               repaired.upsertedCount++;
-              repaired.upsertedIds[bulkOps.indexOf(op)] = id;
+              repaired.upsertedIds[op.index] = id;
             } else {
               repaired.matchedCount++;
               repaired.modifiedCount++;
@@ -2310,7 +2358,7 @@ export function createMessageMethods(
       if (!guarded.length) return result;
       const upsertedIds: Record<number, unknown> = { ...repaired.upsertedIds };
       for (const [index, id] of Object.entries(result?.upsertedIds ?? {})) {
-        upsertedIds[bulkOps.indexOf(ordinary[Number(index)])] = id;
+        upsertedIds[ordinary[Number(index)]?.index ?? -1] = id;
       }
       return {
         insertedCount: 0,
@@ -3311,19 +3359,7 @@ export function createMessageMethods(
     kind,
     claimId,
     batchId,
-  }: {
-    userId: string;
-    conversationId: string;
-    messageId: string;
-    taskIds?: string[];
-    /** Receipt-backed results can precede the message projection. */
-    allowMissingMessage?: true;
-    /** Manual rollback must not erase a committed receipt handoff. */
-    onlyIfUnreconciled?: true;
-    batchId?: string;
-    kind: 'manual' | 'wakeup';
-    claimId: string;
-  }): Promise<boolean> {
+  }: Parameters<MessageMethods['releaseBackgroundToolResultClaims']>[0]): Promise<boolean> {
     if (onlyIfUnreconciled === true && kind !== 'manual')
       throw new TypeError('Unreconciled rollback requires a manual claim');
     if (taskIds?.length === 0) {
@@ -3441,6 +3477,35 @@ export function createMessageMethods(
       { $push: { content: { type: ContentTypes.ERROR, [ContentTypes.ERROR]: error } } },
     );
     return result.modifiedCount === 1;
+  }
+
+  async function addPluginNotes({
+    notes,
+    ...message
+  }: Parameters<MessageMethods['addPluginNotes']>[0]): Promise<boolean> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const result = await Message.updateOne(
+      { ...message, isCreatedByUser: true },
+      { $push: { pluginContext: { $each: [...notes] } } },
+    );
+    return result.matchedCount === 1;
+  }
+
+  async function findStartNotes(user: string, conversationId: string): Promise<PluginNote[]> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const [stored, chat] = await Promise.all([
+      Message.findOne(
+        { user, conversationId, 'pluginContext.isStart': true },
+        { _id: 0, pluginContext: 1 },
+      ).lean(),
+      /** The message is missing where the first turn failed, or was not stored. */
+      Conversation.findOne({ user, conversationId })
+        .select('startNotes -_id')
+        .lean<Pick<IConversation, 'startNotes'>>(),
+    ]);
+    const notes = stored?.pluginContext?.filter((note) => note.isStart === true);
+    return notes ?? chat?.startNotes ?? [];
   }
 
   /**
@@ -5913,6 +5978,8 @@ export function createMessageMethods(
     claimBackgroundToolResults,
     confirmBackgroundToolResultClaim,
     releaseBackgroundToolResultClaims,
+    addPluginNotes,
+    findStartNotes,
     updateMessage,
     recordSubagentTaskControlReceipt,
     getSubagentTaskControlReceipt,

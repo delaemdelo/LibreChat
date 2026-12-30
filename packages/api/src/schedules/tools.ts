@@ -337,6 +337,7 @@ async function cancel(
   if (run.scheduleId === id) {
     return refuse('running_now', 'This run belongs to that schedule, so it cannot remove it.');
   }
+  run.signal?.throwIfAborted();
   const outcome = await deps.deleteSchedule(id, userId);
   if (outcome === 'not_found') return refuse('not_found', 'The schedule is gone already.');
   return {
@@ -375,6 +376,7 @@ const tools: AutomationTools<ScheduleToolDeps> = createAutomationTools<
   limits: (config, agent) => resolveScheduleToolLimits(config?.endpoints?.agents?.schedule, agent),
   words: {
     unattended: 'A scheduled or event-started run may create no schedules.',
+    delegated: 'A delegated API key may not create schedules. Create the schedule in Automations.',
     blocked: 'Creating a schedule needs approval, and approvals are turned off on this server.',
     role: "The person's role may not create schedules.",
     nobody:

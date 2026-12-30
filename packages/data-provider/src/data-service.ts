@@ -79,6 +79,17 @@ import type {
   TInsightsConversationsResponse,
 } from './types/insights';
 import type {
+  UsageComparison,
+  ToolFixes,
+  ToolResultsPage,
+  ToolResultsParams,
+  UsageSection,
+  UsagePeriod,
+  UsageDetail,
+  UsagePage,
+  UsageKind,
+} from './types/usage';
+import type {
   ChannelIdentityClient,
   ChannelIdentityResult,
   PersonalChannelLink,
@@ -92,16 +103,6 @@ import type {
   ChannelLinksSummary,
   ChannelLinkRevoked,
 } from './types/providerLinks';
-import type {
-  UsageComparison,
-  ToolResultsPage,
-  ToolResultsParams,
-  UsageSection,
-  UsagePeriod,
-  UsageDetail,
-  UsagePage,
-  UsageKind,
-} from './types/usage';
 import type {
   ResponseReviewView,
   ResponseCancelReceipt,
@@ -150,6 +151,7 @@ import { TOOL_CALL_PREVIEWS_PARAM, TOOL_CALL_PREVIEWS_VERSION } from './previews
 import * as permissions from './accessPermissions';
 import { setClientLimits } from './clientLimits';
 import { legacyFileListPage } from './file-list';
+import { failSecretRequest } from './secret';
 import * as endpoints from './api-endpoints';
 import { uploadEventStream } from './upload';
 import * as mcp from './types/mcpServers';
@@ -363,6 +365,11 @@ export function getSlackApps(cursor?: string): Promise<SlackAppPage> {
 
 export function configureSlackApp(input: ConfigureSlackApp): Promise<SlackAppRegistration> {
   return request.put(`${endpoints.slackWorkspaces()}/apps`, input).catch(channelCredentialFailure);
+}
+
+/** Tells LibreChat that a Slack app is being created, so that it answers Slack's address check. */
+export function openSlackSetup(): Promise<void> {
+  return request.post(`${endpoints.slackWorkspaces()}/apps/setup`);
 }
 
 export function removeSlackApp(appId: string, revision: string): Promise<void> {
@@ -610,6 +617,10 @@ export function getUsageSections(period: UsagePeriod): Promise<UsageSection[]> {
 
 export function getToolResults(params: ToolResultsParams): Promise<ToolResultsPage> {
   return request.get(`${endpoints.usage()}/tools${insightsQuery(params)}`);
+}
+
+export function getToolFixes(period: UsagePeriod): Promise<ToolFixes> {
+  return request.get(`${endpoints.usage()}/fixes${insightsQuery(period)}`);
 }
 
 export function getInsights(params: TInsightsParams = {}): Promise<TInsightsResponse> {
@@ -1180,6 +1191,9 @@ async function changeFileTrash(path: string, fileIds: string[]): Promise<f.FileT
         const response: f.FileTrashResult = await request.post(path, { fileIds: batch });
         result.changed.push(...response.changed);
         result.failed.push(...response.failed);
+        if (response.lockedFiles) {
+          result.lockedFiles = [...(result.lockedFiles ?? []), ...response.lockedFiles];
+        }
       } catch {
         result.failed.push(...batch);
       }
@@ -1378,6 +1392,39 @@ export const getModelSpecHandoffs = (): Promise<ag.ModelSpecHandoffTarget[]> =>
 
 export const getA2AAgent = (id: string): Promise<ag.A2AAgentSummary> =>
   request.get(endpoints.agents({ path: `a2a/${encodeURIComponent(id)}` }));
+
+/** With `tool`, also what one asks for that the agent does not have yet. */
+export const getAgentSecrets = (agentId: string, tool?: string): Promise<ag.AgentSecretsResponse> =>
+  request.get(endpoints.agentSecrets(agentId), { params: { tool } });
+
+export const createAgentSecret = ({
+  agentId,
+  ...secret
+}: ag.SaveAgentSecretRequest): Promise<ag.AgentSecret> =>
+  request.post(endpoints.agentSecrets(agentId), secret).catch(failSecretRequest);
+
+export const updateAgentSecret = ({
+  agentId,
+  name,
+  ...secret
+}: ag.SaveAgentSecretRequest): Promise<ag.AgentSecret> =>
+  request.put(endpoints.agentSecrets(agentId, name), secret).catch(failSecretRequest);
+
+export const deleteAgentSecret = ({ agentId, name }: ag.AgentSecretRequest): Promise<void> =>
+  request.delete(endpoints.agentSecrets(agentId, name));
+
+export const getOwnAgentSecrets = (agentId?: string): Promise<ag.OwnAgentSecretsResponse> =>
+  request.get(endpoints.ownAgentSecrets(agentId));
+
+export const saveOwnAgentSecret = ({
+  agentId,
+  name,
+  ...secret
+}: ag.SaveOwnAgentSecretRequest): Promise<ag.OwnAgentSecret> =>
+  request.put(endpoints.ownAgentSecrets(agentId, name), secret).catch(failSecretRequest);
+
+export const deleteOwnAgentSecret = ({ agentId, name }: ag.AgentSecretRequest): Promise<void> =>
+  request.delete(endpoints.ownAgentSecrets(agentId, name));
 
 export const listAgents = (params: ag.AgentListParams): Promise<ag.AgentListResponse> => {
   return request.get(
@@ -1929,19 +1976,20 @@ export const listMessages = (params?: q.MessagesListParams): Promise<q.MessagesL
   return request.get(endpoints.messages(params ?? {}));
 };
 
-export function updateMessage(payload: t.TUpdateMessageRequest): Promise<unknown> {
-  const { conversationId, messageId, text } = payload;
+export function updateMessage(payload: t.TUpdateMessageRequest): Promise<t.TUpdatedMessage> {
+  const { conversationId, messageId, text, sendUnchecked } = payload;
   if (!conversationId) {
     throw new Error('conversationId is required');
   }
 
   return request.put(endpoints.messages({ conversationId, messageId }), {
     text,
+    ...(sendUnchecked === true && { sendUnchecked }),
   });
 }
 
-export function updateMessageContent(payload: t.TUpdateMessageContent): Promise<unknown> {
-  const { conversationId, messageId, index, text } = payload;
+export function updateMessageContent(payload: t.TUpdateMessageContent): Promise<t.TUpdatedMessage> {
+  const { conversationId, messageId, index, text, sendUnchecked } = payload;
   if (!conversationId) {
     throw new Error('conversationId is required');
   }
@@ -1949,6 +1997,7 @@ export function updateMessageContent(payload: t.TUpdateMessageContent): Promise<
   return request.put(endpoints.messages({ conversationId, messageId }), {
     text,
     index,
+    ...(sendUnchecked === true && { sendUnchecked }),
   });
 }
 
@@ -3205,6 +3254,8 @@ export function getGraphApiToken(params: q.GraphTokenParams): Promise<q.GraphTok
 /* Active Jobs */
 export interface ActiveJobsResponse {
   activeJobIds: string[];
+  /** The chats that runs without a stream the page can follow write into, with their ids. */
+  answering?: Record<string, string[]>;
   /** Of the chat asked about. Absent when none was, or when it cannot be read at the moment. */
   scheduled?: sch.TScheduledChat;
 }

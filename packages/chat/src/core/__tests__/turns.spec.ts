@@ -326,6 +326,16 @@ describe('buildTurn', () => {
     expect(turn.fileEffects).toBeUndefined();
   });
 
+  it('sends the files of an edited message without their places in the old one', () => {
+    const files = [{ file_id: 'file-1', filename: 'a.pdf', parts: [1] }];
+    const edited = buildTurn(input({ options: { overrideFiles: files } }));
+    expect(edited.currentMsg.files).toEqual([{ file_id: 'file-1', filename: 'a.pdf' }]);
+
+    const options = { overrideFiles: files, isRegenerate: true };
+    const params = { text: user.text, messageId: user.messageId };
+    expect(buildTurn(input({ params, options })).currentMsg.files).toEqual(files);
+  });
+
   it('regenerates under the user message and replays its files', () => {
     const turn = buildTurn(
       input({
@@ -377,6 +387,44 @@ describe('buildTurn', () => {
       expect(staged.get('pending')?.pastedText).toBe('unrelated draft');
     },
   );
+
+  const imageEdit = {
+    file_id: 'picture',
+    shapes: [{ type: 'rect' as const, x: 0, y: 0, width: 0.5, height: 0.5 }],
+  };
+
+  /* Sent again by regenerate, Rerun, Continue or an edit of the reply: a prompt whose first send
+   * failed is stored nowhere else, so a turn without its area would edit the whole image. */
+  it.each([
+    ['a regeneration', { isRegenerate: true }],
+    ['a continued reply', { isRegenerate: true, isContinued: true, isEdited: true }],
+    [
+      'an edited reply',
+      {
+        isRegenerate: true,
+        isEdited: true,
+        editedMessageId: response.messageId,
+        editedContent: { index: 1, type: ContentTypes.TEXT as const, text: 'edited' },
+      },
+    ],
+  ])('takes the area of its prompt into %s', (_name, options) => {
+    const turn = buildTurn(
+      input({
+        text: user.text,
+        params: { text: user.text, messageId: user.messageId, parentMessageId: user.messageId },
+        options,
+        cachedMessages: [{ ...user, imageEdit }, response],
+      }),
+    );
+
+    expect(createPayload(turn.submission).payload).toMatchObject({ imageEdit });
+  });
+
+  it('gives a new message no area of an earlier one', () => {
+    const turn = buildTurn(input({ cachedMessages: [{ ...user, imageEdit }, response] }));
+
+    expect(turn.currentMsg).not.toHaveProperty('imageEdit');
+  });
 
   it('edits a content part on a copy, leaving the cached response untouched', () => {
     const turn = buildTurn(

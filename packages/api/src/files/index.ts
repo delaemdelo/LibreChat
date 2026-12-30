@@ -11,6 +11,8 @@ export type { ProviderImage } from './credentials';
 export * from './deletion';
 export * from './download';
 export * from './finalize';
+export * from './locks';
+export * from './owner';
 export * from './storage';
 export * from './operations';
 export * from './dispatch';
@@ -57,7 +59,11 @@ export * from './text';
 export * from './list';
 export * from './access';
 
-export { SpreadsheetBusyError, UnsupportedTextEncodingError } from './upload/errors';
+export {
+  EmptyExtractedTextError,
+  SpreadsheetBusyError,
+  UnsupportedTextEncodingError,
+} from './upload/errors';
 export { decodeTextBuffer, tryDecodeTextBuffer } from './decode';
 export { SpreadsheetLimitError } from './documents/workbook';
 export * from './trash';

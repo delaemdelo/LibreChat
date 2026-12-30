@@ -32,8 +32,13 @@ import {
   getMessageClipboardSource,
   useCopyMessageToClipboard,
 } from '~/hooks';
+import {
+  useIsAnswering,
+  useCachedMessages,
+  useForkConvoMutation,
+  useGetEndpointsQuery,
+} from '~/data-provider';
 import { useSelectedSender, useHideSelectedAuthor } from '~/components/Chat/Menus/Endpoints/shown';
-import { useForkConvoMutation, useCachedMessages, useGetEndpointsQuery } from '~/data-provider';
 import EventSubscription from '~/components/Chat/Messages/Content/EventSubscription';
 import EventNotice from '~/components/Chat/Messages/Content/EventNotice';
 import { runPlaygroundAction } from '~/components/Chat/Playground/state';
@@ -104,11 +109,16 @@ function useAppMessageCopy({ message, searchResults, variant }: MessageCopyInput
     searchResults,
     variant: clipboardSource.variant ?? variant,
   });
-  const canCopy = useMemo(
-    () => hasCopyableText({ ...clipboardSource, searchResults }),
-    [clipboardSource, searchResults],
-  );
-  return { copyToClipboard, canCopy };
+  // Streaming rows can unmount without ever showing the copy action.
+  return useMemo(() => {
+    let available: boolean | undefined;
+    return {
+      copyToClipboard,
+      get canCopy() {
+        return (available ??= hasCopyableText({ ...clipboardSource, searchResults }));
+      },
+    };
+  }, [clipboardSource, searchResults, copyToClipboard]);
 }
 
 function useAppGetMessages(): () => TMessage[] | undefined {
@@ -213,6 +223,7 @@ export const appMessagesHost: MessagesHost = {
   useAutoScroll: () => useAtomValue(autoScrollAtom),
   useFollowResponse: () => useAtomValue(followResponseAtom),
   useSeenSource: useConversationSeenSource,
+  useIsAnswering,
   useEndpointsConfig,
   useMaximizeChatSpace: () => useRecoilValue(store.maximizeChatSpace),
   useFlatThread: () => FLAT_THREAD,

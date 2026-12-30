@@ -1226,12 +1226,18 @@ describe('Message Operations', () => {
           createdAt,
           attachments: [appAttachment(0, 100_000)] as unknown as IMessage['attachments'],
         },
+        { ...mockMessageData, messageId: 'last', createdAt },
       ];
+      await methods.bulkSaveMessages([messages[0]], true);
       const created = await methods.bulkSaveMessages(messages, true);
-      expect(created).toMatchObject({ upsertedCount: 2, modifiedCount: 0 });
+      expect(created).toMatchObject({ upsertedCount: 2, modifiedCount: 1 });
+      const [row, last] = await Promise.all([
+        Message.findOne({ messageId: 'app' }).lean(),
+        Message.findOne({ messageId: 'last' }).lean(),
+      ]);
+      expect(created).toHaveProperty('upsertedIds', { 1: row?._id, 2: last?._id });
       const modified = await methods.bulkSaveMessages(messages, true);
-      expect(modified).toMatchObject({ upsertedCount: 0, modifiedCount: 2, matchedCount: 2 });
-      const row = await Message.findOne({ messageId: 'app' }).lean();
+      expect(modified).toMatchObject({ upsertedCount: 0, modifiedCount: 3, matchedCount: 3 });
       expect(row?.createdAt).toEqual(createdAt);
       expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(80_000);
     });
@@ -2045,6 +2051,47 @@ describe('Message Operations', () => {
         'Invalid conversation ID: invalid-id (context: message-save-test)',
       );
       expect(logger.info).not.toHaveBeenCalled();
+    });
+
+    it('adds to the stored attachments without replacing them when asked to append', async () => {
+      const conversationId = uuidv4();
+      const row = { messageId: 'answer', conversationId, user: 'user123', isCreatedByUser: false };
+      const kept = { type: 'image', file_id: 'kept' };
+      const download = { filename: 'report.csv', filepath: '/download/report.csv' };
+      const search = { type: 'web_search', toolCallId: 'call_2' };
+      await saveMessage(mockCtx, { ...row, attachments: [kept, download] });
+
+      await saveMessage(
+        mockCtx,
+        {
+          ...row,
+          text: 'resumed',
+          attachments: [download, { file_id: 'added' }, search],
+        },
+        { appendAttachments: true },
+      );
+
+      const stored = await Message.findOne({ messageId: 'answer' }).lean();
+      expect(stored?.text).toBe('resumed');
+      expect(stored?.attachments).toEqual([kept, download, { file_id: 'added' }, search]);
+    });
+
+    it('appends the unsaved-file notice of another tool call that names the same file', async () => {
+      const conversationId = uuidv4();
+      const row = { messageId: 'shared', conversationId, user: 'user123', isCreatedByUser: false };
+      const notice = { type: 'a2a_dropped_file', filename: 'report.pdf' };
+      const first = { ...notice, toolCallId: 'call_1' };
+      const second = { ...notice, toolCallId: 'call_2' };
+      await saveMessage(mockCtx, { ...row, attachments: [first] });
+
+      await saveMessage(
+        mockCtx,
+        { ...row, attachments: [first, second] },
+        { appendAttachments: true },
+      );
+
+      const stored = await Message.findOne({ messageId: 'shared' }).lean();
+      expect(stored?.attachments).toEqual([first, second]);
     });
   });
 
@@ -7806,5 +7853,32 @@ describe('disconnect snapshot writes', () => {
       await saveMessage(ctx, { ...terminal, text: 'stale' }, { snapshot: 'promote' }),
     ).toBeNull();
     expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject(terminal);
+  });
+});
+
+describe('addPluginNotes', () => {
+  const target = { user: 'user-notes', conversationId: uuidv4() };
+  const notes = [{ plugin: 'Style', text: 'Be short.' }];
+
+  it('goes behind what plugins said about the message before', async () => {
+    const { addPluginNotes, findStartNotes } = createMessageMethods(mongoose);
+    const earlier = { plugin: 'Calendar', text: 'It ships on Friday.' };
+    await Message.create([
+      { ...target, messageId: 'question', isCreatedByUser: true, pluginContext: [earlier] },
+      { ...target, messageId: 'answer', isCreatedByUser: false },
+    ]);
+    expect(await addPluginNotes({ ...target, messageId: 'question', notes })).toBe(true);
+    expect(await addPluginNotes({ ...target, messageId: 'answer', notes })).toBe(false);
+    expect(await addPluginNotes({ ...target, user: 'x', messageId: 'question', notes })).toBe(
+      false,
+    );
+    const [question] = await Message.find({ messageId: 'question' }).lean();
+    expect(question.pluginContext).toEqual([earlier, ...notes]);
+
+    expect(await findStartNotes(target.user, target.conversationId)).toEqual([]);
+    const start = { plugin: 'Style', text: 'Be kind.', isStart: true };
+    expect(await addPluginNotes({ ...target, messageId: 'question', notes: [start] })).toBe(true);
+    expect(await findStartNotes(target.user, target.conversationId)).toEqual([start]);
+    expect(await findStartNotes('someone-else', target.conversationId)).toEqual([]);
   });
 });

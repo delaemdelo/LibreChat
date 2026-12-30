@@ -6,6 +6,7 @@ const {
   updateAgent,
   refreshAgentS3AvatarUrl,
   persistAgentWithCopiedS3Avatar,
+  replaceAgentAvatar,
   toCreatedAgent,
   sendAgentRefusal,
   checkAgentContent,
@@ -24,12 +25,12 @@ const {
   getAgentListAccess,
   listAgentCategories,
   getAgentUploadTools,
+  getVisibleAgentServers,
   getAgentChatParameters,
   getAgentListAvatarRefreshKey,
-  collectToolResourceFileIds,
   normalizeToolResourceFiles,
   resolveDuplicateToolResources,
-  stripFileIdsFromToolResources,
+  pruneToolResourceFileIds,
   inspectContent,
   checkActionContent,
   extractFileContent,
@@ -47,17 +48,19 @@ const {
   mapMarketplaceListError,
   instructionsContentForScan,
   authorizeAgentRestore,
-  getAgentRestoreErrorStatus,
+  getSafeAgentHandlerErrorResponse,
+  getSafeErrorText,
   loadAttachedAgentActions,
   loadAgentActionSets,
   applySdkAgentBindingWrite,
   authorizeAgentTools,
   prepareDuplicateMCP,
-  getSdkAgentWriteErrorStatus,
   sanitizeAzureAgent,
   sanitizeAzureAgents,
   removeStagedUpload,
   supportsImageArea,
+  settleAll,
+  copySecretsToAgent,
 } = require('@librechat/api');
 const {
   Tools,
@@ -86,6 +89,7 @@ const { filterFile, deleteAgentWithFiles } = require('~/server/services/Files/pr
 const { getCachedTools, getAppConfig } = require('~/server/services/Config');
 const {
   createMCPPermissionContext,
+  getAccessibleMCPServers,
   resolveConfigServers,
   userCanUseMCPServers,
 } = require('~/server/services/MCP');
@@ -249,51 +253,11 @@ const filterAuthorizedTools = (params) =>
  * @param {string} params.logPrefix
  * @returns {Promise<number>} Count of removed file references.
  */
-const pruneToolResourceFileIdsForAgent = async ({
-  tool_resources,
-  ownerIds,
-  existingToolResources,
-  logPrefix,
-}) => {
-  const referencedFileIds = collectToolResourceFileIds(tool_resources);
-  if (referencedFileIds.length === 0) {
-    return 0;
-  }
-  const ownerIdSet = new Set(
-    (Array.isArray(ownerIds) ? ownerIds : [ownerIds])
-      .filter(Boolean)
-      .map((ownerId) => ownerId.toString()),
-  );
-  const existingFileIds = new Set(collectToolResourceFileIds(existingToolResources ?? {}));
-
-  try {
-    const files = await db.getFiles({ file_id: { $in: referencedFileIds } }, null, {
-      file_id: 1,
-      user: 1,
-    });
-    const allowedIds = new Set(
-      (files ?? [])
-        .filter((file) => {
-          if (!file.user) {
-            return false;
-          }
-          return existingFileIds.has(file.file_id) || ownerIdSet.has(file.user.toString());
-        })
-        .map((file) => file.file_id),
-    );
-    const disallowedIds = referencedFileIds.filter((id) => !allowedIds.has(id));
-    if (disallowedIds.length > 0) {
-      logger.warn(`${logPrefix} Pruning ${disallowedIds.length} invalid file reference(s)`);
-      return stripFileIdsFromToolResources(tool_resources, disallowedIds).removedCount;
-    }
-    return 0;
-  } catch (fileCheckError) {
-    logger.warn(`${logPrefix} File ownership check failed, pruning incoming file references`, {
-      error: fileCheckError?.message,
-    });
-    return stripFileIdsFromToolResources(tool_resources, referencedFileIds).removedCount;
-  }
-};
+const pruneToolResourceFileIdsForAgent = (params) =>
+  pruneToolResourceFileIds({
+    ...params,
+    getFiles: db.getFiles,
+  });
 
 /**
  * The collaborators that decide which tools this request's user may attach.
@@ -388,6 +352,13 @@ const getAgentHandler = async (req, res, expandProperties) => {
       }
     }
 
+    /** Started here so that it runs beside the reads below. It never rejects. */
+    const visibleServers = getVisibleAgentServers(
+      expandProperties ? undefined : agent.mcpServerNames,
+      req.user,
+      { canUseServers: (user) => userCanUseMCPServers(user, req), getAccessibleMCPServers },
+    );
+
     // Check if agent is public
     const isPublic = await hasPublicPermission({
       resourceType: ResourceType.AGENT,
@@ -416,6 +387,7 @@ const getAgentHandler = async (req, res, expandProperties) => {
         model: agent.model,
         model_parameters: getAgentChatParameters(agent.model_parameters),
         tools: getAgentUploadTools(agent.tools),
+        mcpServerNames: await visibleServers,
         allow_parameter_overrides: agent.allow_parameter_overrides,
         allow_caller_instructions: agent.allow_caller_instructions,
         isPublic: agent.isPublic,
@@ -712,17 +684,10 @@ const duplicateAgentHandler = async (req, res) => {
       return fullActionId;
     };
 
-    const agentActions = await Promise.all(
-      sanitizedActions.map((action) =>
-        duplicateAction(action).catch((error) => {
-          logger.error('[/agents/:id/duplicate] Error duplicating Action:', error);
-        }),
-      ),
-    );
-    newAgentData.actions = agentActions;
-
     let newAgent;
     try {
+      /** One failed copy fails the whole duplicate, once every write has settled. */
+      newAgentData.actions = await settleAll(sanitizedActions.map(duplicateAction));
       newAgent = await persistAgentWithCopiedS3Avatar(
         {
           avatar: newAgentData.avatar,
@@ -736,12 +701,13 @@ const duplicateAgentHandler = async (req, res) => {
     } catch (error) {
       await db.deleteActions({ agentId: newAgentId, user: userId }).catch((cleanupError) => {
         logger.error(
-          '[/agents/:id/duplicate] Failed to clean up cloned Actions after Agent creation failed:',
+          '[/agents/:id/duplicate] Failed to clean up cloned Actions after the duplicate failed:',
           cleanupError,
         );
       });
       throw error;
     }
+    await copySecretsToAgent(db, id, newAgentId);
 
     try {
       await Promise.all([
@@ -783,11 +749,9 @@ const duplicateAgentHandler = async (req, res) => {
       actions: newActionsList,
     });
   } catch (error) {
-    logger.error('[/Agents/:id/duplicate] Error duplicating Agent:', error);
-    if (error?.statusCode === 409) {
-      return res.status(409).json({ error: error.message });
-    }
-    res.status(getSdkAgentWriteErrorStatus(error)).json({ error: error.message });
+    logger.error(`[/Agents/:id/duplicate] Error duplicating Agent: ${getSafeErrorText(error)}`);
+    const { status, body } = getSafeAgentHandlerErrorResponse(error, 'Failed to duplicate agent');
+    return res.status(status).json(body);
   }
 };
 
@@ -910,7 +874,8 @@ const getListAgentsHandler = async (req, res) => {
             resourceType: ResourceType.SKILL,
             requiredPermissions: PermissionBits.VIEW,
           }),
-      /** Runtimes are set in the base config only, and reading it takes no database query. */
+      /** Runtimes and `avatarRefresh` are set in the base config only, and reading it takes no
+       *  database query. */
       getAppConfig({ baseOnly: true }),
     ]);
 
@@ -929,7 +894,7 @@ const getListAgentsHandler = async (req, res) => {
     });
     const agents = listRuntimeKinds(data?.data ?? [], baseConfig?.endpoints?.agents);
 
-    const avatarRefresh = req.config?.endpoints?.[EModelEndpoint.agents]?.avatarRefresh;
+    const avatarRefresh = baseConfig?.endpoints?.[EModelEndpoint.agents]?.avatarRefresh;
     const cachedRefresh = await resolveAvatarRefresh({
       agents,
       userId,
@@ -1043,36 +1008,23 @@ const uploadAgentAvatarHandler = async (req, res) => {
       tenantId: req.user.tenantId,
     });
 
-    const image = {
-      filepath: avatarUrl,
-      source: fileStrategy,
-    };
-
-    let _avatar = existingAgent.avatar;
-
-    if (_avatar && _avatar.source) {
-      const { deleteFile } = getStrategyFunctions(_avatar.source);
-      try {
-        await deleteFile(req, {
-          filepath: _avatar.filepath,
-          user: req.user.id,
-          tenantId: req.user.tenantId,
-        });
-        await db.deleteFileByFilter({ user: req.user.id, filepath: _avatar.filepath });
-      } catch (error) {
-        logger.error('[/:agent_id/avatar] Error deleting old avatar', error);
-      }
-    }
-
-    const data = {
-      avatar: {
-        filepath: image.filepath,
-        source: image.source,
+    const updatedAgent = await replaceAgentAvatar({
+      req,
+      agentId: agent_id,
+      previous: existingAgent.avatar,
+      next: {
+        filepath: avatarUrl,
+        source: fileStrategy,
       },
-    };
-
-    const updatedAgent = await db.updateAgent({ id: agent_id }, data, {
-      updatingUserId: req.user.id,
+      userId: req.user.id,
+      tenantId: req.user.tenantId,
+      updateAgent: (data) =>
+        db.updateAgent({ id: agent_id }, data, {
+          updatingUserId: req.user.id,
+        }),
+      getAgent: () => db.getAgent({ id: agent_id }, { avatar: 1 }, { primary: true }),
+      getDeleter: (source) => getStrategyFunctions(source)?.deleteFile,
+      deleteFileByFilter: db.deleteFileByFilter,
     });
     await attachOwnerContacts([updatedAgent]);
 
@@ -1306,8 +1258,13 @@ const revertAgentVersionHandler = async (req, res) => {
 
     return res.json(sanitizeAzureAgent(presentedAgent));
   } catch (error) {
-    logger.error('[/agents/:id/revert] Error reverting Agent version', error);
-    res.status(getAgentRestoreErrorStatus(error)).json({ error: error.message });
+    logger.error(`[/agents/:id/revert] Error reverting Agent version: ${getSafeErrorText(error)}`);
+    const { status, body } = getSafeAgentHandlerErrorResponse(
+      error,
+      'Failed to revert agent version',
+      { allowDocumentTooLarge: true },
+    );
+    return res.status(status).json(body);
   }
 };
 /**
