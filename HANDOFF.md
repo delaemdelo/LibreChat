@@ -217,6 +217,7 @@ git push origin main
 - Docker registry встроен в Gitea: `gitea.delaemdelo.com/dd/<имя>` (org `dd`).
 - Docker login: `docker login gitea.delaemdelo.com -u ai` — токен из `/root/.secrets.env` (`GITEA_ACCESS_TOKEN`, юзер `ai`, права `read:package`+`write:package`).
 - Retention: правило в org dd → Settings → Packages (Container): keep 1 + keep `^(main|rc|dd)$`, remove `^sha256:|-([0-9a-f]{7,40})$`. Форс-прогон: admin → Monitoring → Cron Tasks → cleanup_rules → Run now.
+  **Решение (2026-12-30): keep 1 — осознанная норма.** Откатный образ в registry не храним: откат = пересборка из git по BUILD_COMMIT (записан в HANDOFF и в метках образа, `docker inspect`), ~15–20 мин с нуля / 2–3 мин с кэшем agentbox. Локальные старые образы на ai и agentbox можно удалять сразу после выкладки новой версии.
 
 ### Сборка LibreChat на agentbox (Docker 29.x из репо docker.com)
 ```bash
