@@ -69,6 +69,7 @@ export interface DiscoverConnectedAgentsParams<TRequest extends TurnSource = Ser
   getEndpointModels: ValidateAgentModelParams['getEndpointModels'];
   loadTools: InitializeAgentParams['loadTools'];
   requestFiles?: InitializeAgentParams['requestFiles'];
+  namedFileIds?: InitializeAgentParams['namedFileIds'];
   conversationId?: string | null;
   parentMessageId?: string | null;
   /** Normalized runtime request metadata forwarded to MCP tool loading. */
@@ -149,6 +150,8 @@ export interface DiscoverConnectedAgentsParams<TRequest extends TurnSource = Ser
    * behaves when run as the primary.
    */
   backgroundToolsAvailable?: InitializeAgentParams['backgroundToolsAvailable'];
+  /** Forwarded like the gate above. */
+  backgroundEndsWithRun?: InitializeAgentParams['backgroundEndsWithRun'];
   /**
    * Run-level `tool_intents` capability gate. Forwarded verbatim so a
    * handoff/connected agent's opted-in tools get the injected `intent` param,
@@ -313,6 +316,7 @@ export async function initializeLoadedAgent(
         agent,
         loadTools: params.loadTools,
         requestFiles: params.requestFiles,
+        namedFileIds: params.namedFileIds,
         conversationId: params.conversationId,
         parentMessageId: params.parentMessageId,
         requestBody: params.requestBody,
@@ -334,6 +338,7 @@ export async function initializeLoadedAgent(
         resolveLinkedInstructions: params.resolveLinkedInstructions,
         recordLinkedPromptUsage: params.recordLinkedPromptUsage,
         backgroundToolsAvailable: params.backgroundToolsAvailable,
+        backgroundEndsWithRun: params.backgroundEndsWithRun,
         toolIntentsAvailable: params.toolIntentsAvailable,
         statefulSessionsAvailable: params.statefulSessionsAvailable,
         allowedStatefulCodeEnvironments: params.allowedStatefulCodeEnvironments,

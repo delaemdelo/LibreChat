@@ -2,16 +2,43 @@
 
 ## Unreleased
 
+- `ChatPanel` shows a question of the `ask_user_question` tool once. It drew the question a second time above the card that takes the answer.
+- A question of a tool that a subagent runs shows below the row of the subagent and in its opened conversation, and names the subagent. The tool was told that nobody can answer.
+
+## 0.1.0-next.25
+
+- A reply that a person stopped ends with what was written so far, without a notice below it, also after a reload. It needs a LibreChat server that saves who ended the reply (`finish_reason: 'cancelled'`); replies stopped earlier keep the notice, as does a reply stopped before its first word. A reply that ended by itself, such as at the step limit, says so as before.
+- `ChatPanelPicker` shows an agent's own picture where `describe` names no `icon` for it. Pass `icon: null` for a row without one.
+- An answered question stays with its own question when a provider uses a tool call ID again. A later question could show the earlier answer, and its group could close while it was still open.
+- Tool details opened while a reply is running stay open when the reader leaves the chat and comes back to the saved reply.
+- The message jump list shows the words of a question sent over the Responses API with several parts. It showed them as JSON.
+- `cancelQueued` and `useCancelQueuedTurn` get `resend: true` when a queued message is taken back to be sent at once. A host that passes it on to the server keeps the messages behind it waiting for the reply. A host that ignores it works as before.
+- A decision, an answer or a tool's input sent while the server cannot run agents waits up to two minutes and is sent again. When that is over, the card says that nothing was sent instead of a general error, and the reader can try again.
+- A file that was deleted or cannot be read says "No longer available" in a citation, without a download. It blamed the file type and offered a broken download.
+- A tool call that was refused reads as not run everywhere: in a subagent opened from a shared chat, in the progress of a background subagent, and in the header of a group with long tool names, where the count was cut off.
+- A queued message that was not sent shows its words on narrow screens, with the reason below them.
+- `ToolInputCard` and `AnsweredInputs` are exported from `@librechat/chat/components`: what a tool asks its reader while the call waits, and what the reader answered. A host that submits decisions itself through `ResumeSubmitContext` passes `toolInputs` with the open questions and where the answers go. Without it the card only shows the question.
+
+## 0.1.0-next.24
+
 - A command stopped at its time limit or for lack of memory counts as failed again, and its card says why. Commands whose run time or memory was measured read as successful.
 - `buildOptimisticConversation` dates a new chat whose pane holds a blank `createdAt`. The blank one was kept, so a chat started in the open tab had no creation date until a reload.
 - `SelectionMenu` takes the place of `QuoteButton`, the button shown at selected text in messages. Beside quoting, it offers to ask about the passage in a side chat, when the host passes `onAskBeside`, and to dictate a reply, when it passes its dictation as `useDictation`. `QuoteButton` is still exported and is the same component. The label on it is now "Quote", its test id is `selection-menu`. Alt+F10 moves the keyboard focus to it, or the chord a host passes as `shortcut`.
 - The button for selected text stays when the last paragraph of a message is triple-clicked, when the selected answer finishes being written, and comes back when the selection is scrolled out of view and in again. A repeated quote, and one more than a message can hold, are explained instead of ignored.
 - Quoting a passage opens a field at the text for a reply to it. Enter or "Add to message" adds the passage and the reply to the next message, and several can be added before it is sent. A passage with a reply goes out in the text of the message, as a Markdown quote followed by the reply. A passage without one goes out in `quotes`, as before. `pendingRepliesByConvoId` holds the replies that wait for the next message, and `useComposerItems` lists them with `reply` and `edit` when its third argument says the chat can open the field.
 - The message navigation takes the pointer only where its marks are. It covered the last 60 px of the lines beside it, so a word there could not be selected.
+- A host can name the tools of its MCP servers: `toolLabel` in `ToolCallChrome` returns the words for a tool, and its row, its group and the activity line say them instead of the tool's own name. `clickHouseToolLabel` in `@librechat/chat/clickhouse` has them for a ClickHouse server's tools. Without `toolLabel` nothing changes.
 - `requestSideChat` begins an ask for a side chat that has to wait on something first, and tells whether the reader still wants it when that has arrived.
 - The fork panel opened with the keyboard keeps its options in reach when `@ariakit/react` 0.4.45 is installed. Its info box opened by itself and covered them.
 - `@ariakit/react` is pinned to 0.4.45, the version the package is tested with.
 - `ChatPanel` and `ChatPanelRoot` take `notificationPosition`, the edge or corner of the panel its notifications appear at. At the bottom they sit above the message box. Without it they stay at the top center.
+- `ChatPanel` shows a sent message and an empty reply at once. Until the server answered, a new chat kept its landing and a saved chat its old messages, with the message box already empty. A message the server refuses leaves the chat again and is back in the box.
+- Stopping a message in `ChatPanel` before the server has answered shows no error. It said that the message could not be sent and that the connection was lost. The host still hears `unconfirmed`, since the server may have started the turn.
+- `ChatPanel` says when a reply stopped before it finished, also when the reader stopped it, and when a content filter stopped it. A reply made of parts, such as text and tool calls, looked complete.
+- When a tool of an MCP server asks the reader for something while it runs, `ChatPanel` shows the question in the chat and sends the answer back to the tool.
+- The row of a running MCP tool shows how far the tool is, when its server reports it.
+- `ChatPanel` makes its connection anew when `sessionKey` changes. Requests that began under the earlier key stop with an error, and are not sent with the new account's headers or payload.
+- A single tilde no longer strikes text out: `20~60 and 30~50` stays as written. Two tildes on each side still do.
 
 ## 0.1.0-next.23
 

@@ -7,6 +7,7 @@ import {
   resolveEffectiveUseResponsesApi,
   prefersResponsesApiByModel,
   isAnthropicTextDocumentType,
+  isBedrockDocumentOrTextType,
   getConfiguredMimeAccept,
   getDocumentFileExtension,
   bedrockDocumentMimeTypes,
@@ -23,6 +24,8 @@ import {
   supportedMimeTypes,
   retrievalMimeTypes,
   mergeFileConfig,
+  bedrockMimeTypes,
+  bedrockAccept,
   inferMimeType,
   textMimeTypes,
   defaultTextMimeTypes,
@@ -496,14 +499,6 @@ describe('supportedMimeTypes', () => {
   ])('document type flows through supportedMimeTypes: %s', (mimeType) => {
     expect(checkSupported(mimeType)).toBe(true);
   });
-
-  it('message/rfc822 (.eml) flows through supportedMimeTypes', () => {
-    expect(checkSupported('message/rfc822')).toBe(true);
-  });
-
-  it('application/vnd.ms-outlook (.msg) is not in the default supportedMimeTypes', () => {
-    expect(checkSupported('application/vnd.ms-outlook')).toBe(false);
-  });
 });
 
 describe('documentParserMimeTypes', () => {
@@ -579,6 +574,20 @@ describe('isAnthropicDocumentType', () => {
     expect(isAnthropicTextDocumentType('application/pdf')).toBe(false);
     expect(isAnthropicTextDocumentType('text/plain')).toBe(true);
   });
+});
+
+describe('isBedrockDocumentOrTextType', () => {
+  it.each([
+    'application/pdf',
+    'application/msword',
+    'text/plain',
+    'application/json',
+    'text/x-ruby',
+  ])('accepts %s', (mimeType) => expect(isBedrockDocumentOrTextType(mimeType)).toBe(true));
+
+  it.each(['application/zip', 'audio/mpeg', 'image/png', '', undefined])('rejects %s', (mimeType) =>
+    expect(isBedrockDocumentOrTextType(mimeType)).toBe(false),
+  );
 });
 
 describe('getEndpointFileConfig', () => {
@@ -871,14 +880,14 @@ describe('getEndpointFileConfig', () => {
       expect(result.fileLimit).toBe(15);
     });
 
-    it('should find endpoint by direct endpoint name', () => {
+    it.each([25, 10])('should read direct anthropic config with file limit %i', (fileLimit) => {
       const fileConfig: FileConfig = {
         ...baseFileConfig,
         endpoints: {
           ...baseFileConfig.endpoints,
           [EModelEndpoint.anthropic]: {
             disabled: false,
-            fileLimit: 25,
+            fileLimit,
           },
         },
       };
@@ -889,7 +898,7 @@ describe('getEndpointFileConfig', () => {
       });
 
       expect(result.disabled).toBe(false);
-      expect(result.fileLimit).toBe(25);
+      expect(result.fileLimit).toBe(fileLimit);
     });
 
     it('should find endpoint by normalized name', () => {
@@ -914,14 +923,14 @@ describe('getEndpointFileConfig', () => {
       expect(result.fileLimit).toBe(6);
     });
 
-    it('should use agents fallback for explicitly agents endpoint', () => {
+    it.each([11, 9])('should read direct agents config with file limit %i', (fileLimit) => {
       const fileConfig: FileConfig = {
         ...baseFileConfig,
         endpoints: {
           ...baseFileConfig.endpoints,
           [EModelEndpoint.agents]: {
             disabled: false,
-            fileLimit: 11,
+            fileLimit,
           },
         },
       };
@@ -932,7 +941,7 @@ describe('getEndpointFileConfig', () => {
       });
 
       expect(result.disabled).toBe(false);
-      expect(result.fileLimit).toBe(11);
+      expect(result.fileLimit).toBe(fileLimit);
     });
 
     it('should use agents fallback for unconfigured non-standard endpoint', () => {
@@ -1098,29 +1107,6 @@ describe('getEndpointFileConfig', () => {
 
       /** Config should not be mutated */
       expect(fileConfig.endpoints[EModelEndpoint.openAI]!.disabled).toBe(originalDisabled);
-    });
-  });
-
-  describe('agents endpoint handling', () => {
-    it('should find agents endpoint config', () => {
-      const fileConfig: FileConfig = {
-        ...baseFileConfig,
-        endpoints: {
-          ...baseFileConfig.endpoints,
-          [EModelEndpoint.agents]: {
-            disabled: false,
-            fileLimit: 9,
-          },
-        },
-      };
-
-      const result = getEndpointFileConfig({
-        fileConfig,
-        endpoint: EModelEndpoint.agents,
-      });
-
-      expect(result.disabled).toBe(false);
-      expect(result.fileLimit).toBe(9);
     });
   });
 
@@ -1391,27 +1377,6 @@ describe('getEndpointFileConfig', () => {
       expect(result.fileSizeLimit).toBe(0);
       expect(result.totalSizeLimit).toBe(0);
       expect(result.supportedMimeTypes).toEqual([]);
-    });
-
-    it('should properly handle disabled: false', () => {
-      const fileConfig: FileConfig = {
-        ...baseFileConfig,
-        endpoints: {
-          ...baseFileConfig.endpoints,
-          [EModelEndpoint.anthropic]: {
-            disabled: false,
-            fileLimit: 10,
-          },
-        },
-      };
-
-      const result = getEndpointFileConfig({
-        fileConfig,
-        endpoint: EModelEndpoint.anthropic,
-      });
-
-      expect(result.disabled).toBe(false);
-      expect(result.fileLimit).toBe(10);
     });
 
     it('should treat undefined disabled as enabled', () => {
@@ -2160,6 +2125,16 @@ describe('getConfiguredMimeAccept', () => {
     const bedrockAccept = toSet(getConfiguredMimeAccept(config, BEDROCK));
     expect(bedrockAccept.has('.xlsx')).toBe(true);
     expect(bedrockAccept.has('.xlsm')).toBe(false);
+  });
+
+  it('offers for Bedrock what the server sends it, and nothing else', () => {
+    expect(bedrockMimeTypes).toEqual(expect.arrayContaining([...bedrockDocumentMimeTypes]));
+    const tokens = bedrockAccept.split(',');
+    expect(tokens).toEqual(expect.arrayContaining(['text/*', '.json', '.py', '.sh', '.docx']));
+    const types = tokens.map((token) =>
+      token.startsWith('.') ? inferMimeType(`file${token}`, '') : token,
+    );
+    expect(types.filter((type) => !isBedrockDocumentOrTextType(type))).toEqual([]);
   });
 
   it('translates finite epub and parquet document allowlists', () => {

@@ -148,9 +148,10 @@ import { handoffProposalSchema, handoffConfirmationSchema, handoffReceiptSchema 
 import { parseAppRevision, reportAppRevision, APP_REVISION_HEADER } from './revision';
 import { codeSetupAttemptSchema, codeSetupApprovalRequestSchema } from './codeSetup';
 import { TOOL_CALL_PREVIEWS_PARAM, TOOL_CALL_PREVIEWS_VERSION } from './previews';
+import { getClientLimit, setClientLimits } from './clientLimits';
 import * as permissions from './accessPermissions';
-import { setClientLimits } from './clientLimits';
 import { legacyFileListPage } from './file-list';
+import { failSecretRequest } from './secret';
 import * as endpoints from './api-endpoints';
 import { uploadEventStream } from './upload';
 import * as mcp from './types/mcpServers';
@@ -754,8 +755,11 @@ export function getCodeEnvironments(): Promise<t.TCodeEnvironmentsResponse> {
   return request.get(endpoints.codeEnvironments());
 }
 
+/** A first message waits for this answer, so the request ends even if the server never answers. */
 export function getCodeEnvironmentStatus(id: string): Promise<t.TCodeEnvironmentStatusResponse> {
-  return request.get(endpoints.codeEnvironmentStatus(id));
+  return request.get(endpoints.codeEnvironmentStatus(id), {
+    timeout: getClientLimit('codeStatusMs'),
+  });
 }
 
 export function moveConversationCodeEnvironment({
@@ -1270,7 +1274,7 @@ export const getSharedFilePreview = (
   return request.get(endpoints.sharedFilePreview(shareId, fileId, projectId));
 };
 
-export const getAgentFiles = (agentId: string): Promise<f.TFile[]> => {
+export const getAgentFiles = (agentId: string): Promise<f.AgentFileEntry[]> => {
   return request.get(endpoints.agentFiles(agentId));
 };
 
@@ -1391,6 +1395,39 @@ export const getModelSpecHandoffs = (): Promise<ag.ModelSpecHandoffTarget[]> =>
 
 export const getA2AAgent = (id: string): Promise<ag.A2AAgentSummary> =>
   request.get(endpoints.agents({ path: `a2a/${encodeURIComponent(id)}` }));
+
+/** With `tool`, also what one asks for that the agent does not have yet. */
+export const getAgentSecrets = (agentId: string, tool?: string): Promise<ag.AgentSecretsResponse> =>
+  request.get(endpoints.agentSecrets(agentId), { params: { tool } });
+
+export const createAgentSecret = ({
+  agentId,
+  ...secret
+}: ag.SaveAgentSecretRequest): Promise<ag.AgentSecret> =>
+  request.post(endpoints.agentSecrets(agentId), secret).catch(failSecretRequest);
+
+export const updateAgentSecret = ({
+  agentId,
+  name,
+  ...secret
+}: ag.SaveAgentSecretRequest): Promise<ag.AgentSecret> =>
+  request.put(endpoints.agentSecrets(agentId, name), secret).catch(failSecretRequest);
+
+export const deleteAgentSecret = ({ agentId, name }: ag.AgentSecretRequest): Promise<void> =>
+  request.delete(endpoints.agentSecrets(agentId, name));
+
+export const getOwnAgentSecrets = (agentId?: string): Promise<ag.OwnAgentSecretsResponse> =>
+  request.get(endpoints.ownAgentSecrets(agentId));
+
+export const saveOwnAgentSecret = ({
+  agentId,
+  name,
+  ...secret
+}: ag.SaveOwnAgentSecretRequest): Promise<ag.OwnAgentSecret> =>
+  request.put(endpoints.ownAgentSecrets(agentId, name), secret).catch(failSecretRequest);
+
+export const deleteOwnAgentSecret = ({ agentId, name }: ag.AgentSecretRequest): Promise<void> =>
+  request.delete(endpoints.ownAgentSecrets(agentId, name));
 
 export const listAgents = (params: ag.AgentListParams): Promise<ag.AgentListResponse> => {
   return request.get(
@@ -1942,19 +1979,20 @@ export const listMessages = (params?: q.MessagesListParams): Promise<q.MessagesL
   return request.get(endpoints.messages(params ?? {}));
 };
 
-export function updateMessage(payload: t.TUpdateMessageRequest): Promise<unknown> {
-  const { conversationId, messageId, text } = payload;
+export function updateMessage(payload: t.TUpdateMessageRequest): Promise<t.TUpdatedMessage> {
+  const { conversationId, messageId, text, sendUnchecked } = payload;
   if (!conversationId) {
     throw new Error('conversationId is required');
   }
 
   return request.put(endpoints.messages({ conversationId, messageId }), {
     text,
+    ...(sendUnchecked === true && { sendUnchecked }),
   });
 }
 
-export function updateMessageContent(payload: t.TUpdateMessageContent): Promise<unknown> {
-  const { conversationId, messageId, index, text } = payload;
+export function updateMessageContent(payload: t.TUpdateMessageContent): Promise<t.TUpdatedMessage> {
+  const { conversationId, messageId, index, text, sendUnchecked } = payload;
   if (!conversationId) {
     throw new Error('conversationId is required');
   }
@@ -1962,6 +2000,7 @@ export function updateMessageContent(payload: t.TUpdateMessageContent): Promise<
   return request.put(endpoints.messages({ conversationId, messageId }), {
     text,
     index,
+    ...(sendUnchecked === true && { sendUnchecked }),
   });
 }
 
@@ -2396,8 +2435,12 @@ export function listAgentQueuedTurns(
 
 export function cancelAgentQueuedTurn(
   queuedTurnId: string,
+  resend?: boolean,
 ): Promise<qt.TCancelAgentQueuedTurnResponse> {
-  return request.delete(endpoints.agentQueuedTurn(queuedTurnId));
+  return request.deleteWithOptions(
+    endpoints.agentQueuedTurn(queuedTurnId),
+    resend === true ? { params: { resend } } : undefined,
+  );
 }
 
 export function getSchedule(id: string): Promise<sch.TSchedule> {
@@ -3218,6 +3261,8 @@ export function getGraphApiToken(params: q.GraphTokenParams): Promise<q.GraphTok
 /* Active Jobs */
 export interface ActiveJobsResponse {
   activeJobIds: string[];
+  /** The chats that runs without a stream the page can follow write into, with their ids. */
+  answering?: Record<string, string[]>;
   /** Of the chat asked about. Absent when none was, or when it cannot be read at the moment. */
   scheduled?: sch.TScheduledChat;
 }

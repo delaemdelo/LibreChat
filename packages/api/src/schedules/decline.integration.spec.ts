@@ -34,6 +34,7 @@ import { buildToolApprovalPayload } from '~/agents/hitl/__fixtures__/approval';
 import { InMemoryJobStore } from '~/stream/implementations/InMemoryJobStore';
 import { clearRedisTestPrefix } from '~/stream/__tests__/helpers/redis';
 import { RedisJobStore } from '~/stream/implementations/RedisJobStore';
+import { createKeylessText } from '~/protection/private/keys.helper';
 import { buildPendingAction } from '~/agents/hitl/policy';
 import { createFixedPauseReferences } from './reference';
 import { createFixedDispatchJob } from './dispatch';
@@ -44,6 +45,8 @@ const db = new mongoose.Mongoose();
 let mongo: MongoMemoryServer;
 const methods = createMethods(db);
 const tenantId = 'tenant';
+/** The generic sentence a resumed chat is told, marked as this host's. */
+const markedResumeFailure = '{"type":"host_error","message":"Resume failed"}';
 const context = () => ({ userId: new db.Types.ObjectId().toString(), tenantId });
 
 beforeAll(async () => {
@@ -1237,7 +1240,8 @@ async function expectPrivateSettlement(outcome: Outcome, redis?: Redis) {
       await expect(
         loadFixedResumeTarget(resolved, { ...expected, actionId: 'old' }, methods, store),
       ).resolves.toBeNull();
-      const deps = { key: 'ab'.repeat(32), registry: methods, store };
+      const text = createKeylessText();
+      const deps = { text, registry: methods, store };
       const issuer = createFixedPauseReferences(deps);
       const reader = createFixedPauseReferences(deps);
       const approval = await issuer.issue('approval', resolved, expected);
@@ -1254,7 +1258,7 @@ async function expectPrivateSettlement(outcome: Outcome, redis?: Redis) {
       } as unknown as Request;
       const reject = jest.fn();
       const approved = await createFixedApprovalResolver({
-        getKey: () => deps.key,
+        getOwnerText: () => text,
         registry: methods,
         canAccess: async () => true,
         jobs,
@@ -1508,7 +1512,7 @@ async function expectPrivateSettlement(outcome: Outcome, redis?: Redis) {
       const completion = jest.spyOn(jobs, 'completeJob').mockResolvedValueOnce(false);
       try {
         await expect(execution.finalizeFailure('private upstream detail')).resolves.toBe(false);
-        expect(completion).toHaveBeenCalledWith(streamId, 'Resume failed', createdAt, {
+        expect(completion).toHaveBeenCalledWith(streamId, markedResumeFailure, createdAt, {
           expectedProviderExecutionId: next,
         });
       } finally {

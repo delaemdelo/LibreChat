@@ -55,7 +55,8 @@ let Group;
 beforeAll(async () => {
   mongoServer = await MongoMemoryServer.create();
   const mongoUri = mongoServer.getUri();
-  await mongoose.connect(mongoUri);
+  /** Without the background builds of every model, which the lock would have to wait for. */
+  await mongoose.connect(mongoUri, { autoIndex: false, autoCreate: false });
 
   // Initialize all models
   createModels(mongoose);
@@ -838,7 +839,7 @@ describe('PermissionService', () => {
           resourceType: 'non_existent_type',
         }),
       ).rejects.toThrow(
-        'Invalid resourceType: non_existent_type. Valid types: agent, codeEnvironment, promptGroup, mcpServer, remoteAgent, skill, artifact, project, sharedLink',
+        'Invalid resourceType: non_existent_type. Valid types: agent, codeEnvironment, promptGroup, mcpServer, remoteAgent, skill, artifact, project, plugin, sharedLink',
       );
     });
   });

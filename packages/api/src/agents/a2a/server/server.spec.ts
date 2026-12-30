@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { EModelEndpoint } from 'librechat-data-provider';
+import { ErrorTypes, EModelEndpoint } from 'librechat-data-provider';
 import { Role, TaskState, ListTasksRequest, SendMessageRequest } from '@a2a-js/sdk';
 import type { StreamResponse, Task } from '@a2a-js/sdk';
 import type { IUser } from '@librechat/data-schemas';
@@ -15,6 +15,7 @@ import {
   stopDatabase,
   startDatabase,
 } from './serving.helper';
+import { SubmissionRefusedError } from '~/agents/hooks/refusal';
 import { GenerationJobManager } from '~/stream';
 
 jest.setTimeout(60_000);
@@ -111,6 +112,25 @@ const APPROVAL = {
     { action_name: 'secret-tool', tool_call_id: 'secret-call', allowed_decisions: ['approve'] },
   ],
 } as never;
+
+const TOOL_INPUT = {
+  type: 'tool_input' as const,
+  id: 'batch',
+  requests: [
+    {
+      tool_call_id: 'secret-call',
+      name: 'secret-tool',
+      arguments: {},
+      round: 1,
+      request: {
+        server: 'secret-server',
+        questions: [
+          { key: 'q', kind: 'link' as const, message: 'secret?', url: 'https://secret.example' },
+        ],
+      },
+    },
+  ],
+};
 
 const SECRET = /secret/i;
 
@@ -477,6 +497,35 @@ describe('a pause', () => {
     expect(canceled.status?.state).toBe(CANCELED);
   });
 
+  it('for what a tool asks cannot be answered by a caller, and says nothing of it', async () => {
+    const { connect, state, decisions, call } = await serve();
+    const client = await connect(key.key);
+    state.generate = ({ pause }) => pause(TOOL_INPUT);
+    const task = await send(client, 'Pay it');
+    expect(task.status?.state).toBe(AUTH_REQUIRED);
+    expect(statusText(task)).toContain("needs an answer from the account's owner");
+    expect(statusText(task)).toContain(`https://chat.example/responses/${task.id}/review`);
+    expect(JSON.stringify(task)).not.toMatch(SECRET);
+    const message = {
+      messageId: 'a',
+      role: 'ROLE_USER',
+      parts: [{ text: 'done' }],
+      taskId: task.id,
+    };
+    const { text } = await call(key.key, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'SendMessage',
+      params: { message },
+    });
+    expect(JSON.parse(text).error).toMatchObject({
+      code: -32004,
+      message: expect.stringContaining('can answer this'),
+    });
+    expect(decisions).toHaveLength(0);
+    expect((await cancel(client, task.id)).status?.state).toBe(CANCELED);
+  });
+
   it('that nobody decides in time ends the task', async () => {
     const { connect, state, sweep } = await serve();
     const client = await connect(key.key);
@@ -489,6 +538,23 @@ describe('a pause', () => {
     });
     expect(statusText(ended)).toContain('review_expired');
   });
+});
+
+it('tells a caller what a plugin said about its message', async () => {
+  const { connect, state } = await serve();
+  const client = await connect(key.key);
+  const message = 'The plugin "Guard" refused this message: Name a version.';
+  state.generate = async () => {
+    throw new SubmissionRefusedError({
+      code: ErrorTypes.PLUGIN_REFUSED,
+      plugin: 'Guard',
+      message,
+    });
+  };
+  const refused = await send(client, 'Ship it');
+  expect(refused.status?.state).toBe(FAILED);
+  expect(refused.status?.message?.parts[0].content).toEqual({ $case: 'text', value: message });
+  expect(statusText(refused)).toContain('plugin_refused');
 });
 
 it('tells a caller nothing of what went wrong, or of how the answer was made', async () => {

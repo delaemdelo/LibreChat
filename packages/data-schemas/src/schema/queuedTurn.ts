@@ -58,6 +58,7 @@ const terminalReceiptSchema = new Schema(
     effectivePredecessorCreatedAt: { type: Number, min: 0 },
     lineagePredecessorId: { type: String, maxlength: 128 },
     rootPredecessor: { type: Boolean, enum: [true] },
+    resend: { type: Boolean, enum: [true] },
     failure: { type: failureSchema },
   },
   { _id: false },
@@ -118,8 +119,14 @@ const queuedTurnSchema: Schema<IAgentQueuedTurnDocument> = new Schema(
     text: { type: String, required: true, maxlength: 32_768 },
     files: { type: [fileRefSchema], default: undefined },
     quotes: { type: [String], default: undefined },
+    /** Set, if only to an empty list, once plugins have read the message. */
+    pluginContext: {
+      type: [{ _id: false, plugin: String, text: String }],
+      default: undefined,
+    },
     manualSkills: { type: [String], default: undefined },
     codeApprovalMode: { type: String, enum: [...CODE_APPROVAL_MODES] },
+    codeApprovalModeSentAt: { type: Date },
     reasoningOverride: { type: reasoningOverrideSchema },
     openidSession: { type: String, select: false },
     sessionTarget: {
@@ -161,6 +168,7 @@ const queuedTurnSchema: Schema<IAgentQueuedTurnDocument> = new Schema(
     reconciliationClaimUntil: { type: Date },
     reconciliationAttempts: { type: Number, min: 0 },
     terminalReceipt: { type: terminalReceiptSchema },
+    waiting: { type: Boolean },
   },
   { timestamps: true },
 );
@@ -249,6 +257,16 @@ queuedTurnSchema.index(
   {
     name: 'agent_queued_turn_reconciliation_claim',
     partialFilterExpression: { reconciliationClaimId: { $exists: true } },
+  },
+);
+/** Retention release and conversion check whether any waiting turn still references a file.
+ *  Partial on rows that carry a file, so file-less turns never write to it; the scan query
+ *  names the same `files.0` predicate. */
+queuedTurnSchema.index(
+  { tenantId: 1, 'files.file_id': 1, status: 1 },
+  {
+    name: 'agent_queued_turn_files',
+    partialFilterExpression: { 'files.0': { $exists: true } },
   },
 );
 queuedTurnSchema.index({ tenantId: 1, user: 1, status: 1, claimUntil: 1 });

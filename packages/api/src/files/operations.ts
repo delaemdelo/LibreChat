@@ -8,6 +8,7 @@ import type {
   FileSearchUpload,
 } from '@librechat/data-schemas';
 
+import { FileCleanupRefusedError } from './eligibility';
 import { RagEmbeddingError } from './rag/errors';
 
 export type FileStorageUploadObserver = (outcome?: 'rejected') => void;
@@ -20,7 +21,8 @@ export type RawProvisionStorage = Pick<
   Partial<Pick<FileStorageMethods, 'settleFileProvision'>>;
 export type FileProvisionStorage = RawProvisionStorage & { recovery: FileProvisionRecovery };
 export type FileDeleteStorage = FileProvisionStorage &
-  Pick<FileStorageMethods, 'acquireFileDeletion' | 'releaseFileDeletion'>;
+  Pick<FileStorageMethods, 'acquireFileDeletion' | 'releaseFileDeletion'> &
+  Partial<Pick<FileStorageMethods, 'renewFileDeletion'>>;
 
 type StorageIdentity = {
   file_id: string;
@@ -57,9 +59,11 @@ export type StuckSearchUploads = {
 };
 
 type DeletionRun<T> = {
-  file: StorageIdentity & { updatedAt?: Date | string; expiredAt?: Date | string | null };
+  file: StorageIdentity & Pick<FileStorageDeleteClaim, 'updatedAt' | 'expiredAt' | 'purgeClaim'>;
   userId: string;
   storage: FileDeleteStorage;
+  unverifiedCodeRef?: true;
+  onClaim?: (token: string, updatedAt?: Date) => void;
   /** Store confirmation for backends whose missing objects do not prove deletion. */
   rememberCompletion?: boolean;
   /** Search uploads without an answer count as finished when they started before this. */
@@ -77,8 +81,11 @@ type DeletionEntry = {
   phase: 'acquire' | 'operation' | 'release';
   active: boolean;
   retainDeletion: boolean;
+  intactAt?: Date;
+  restoreIntactAt?: Date;
   resumed: boolean;
   primaryConfirmed: boolean;
+  updatedAt?: Date;
   complete?: true;
   uncertain: boolean;
   hasResult: boolean;
@@ -131,6 +138,7 @@ export function isDefinitiveFileStorageFailure(error: unknown): boolean {
   // RAG wraps the HTTP failure; inspect at most two nested causes.
   for (let depth = 0; depth < 3; depth++) {
     if (typeof current !== 'object' || current === null) return false;
+    if (current instanceof FileCleanupRefusedError) return true;
     if (current instanceof RagEmbeddingError) {
       return current.code === 'RAG_EMBEDDING_REFUSED';
     }
@@ -195,7 +203,7 @@ function fileScope(file: StorageIdentity, userId: string): FileStorageScope {
   };
 }
 
-/** App-lifetime recovery only. Unknown claims, including those lost on restart, need manual recovery. */
+/** Retain local results across lost acknowledgements. MongoDB arbitrates interrupted deletes. */
 export function createFileProvisionRecovery(): FileProvisionRecovery {
   const files = new Map<string, Map<string, ProvisionEntry>>();
   const deletions = new Map<string, DeletionEntry>();
@@ -349,9 +357,18 @@ export function createFileProvisionRecovery(): FileProvisionRecovery {
       !(await storage.releaseFileDeletion({
         ...entry.claim,
         retainDeletion: entry.retainDeletion,
+        ...(entry.restoreIntactAt && {
+          restoreIntact: true,
+          restoreIntactAt: entry.restoreIntactAt,
+        }),
+        ...(entry.hasResult && { finished: true }),
         ...(entry.complete && { complete: true }),
       }))
     ) {
+      // Keep retryable release failures, but do not cache a superseded owner forever.
+      if (storage.renewFileDeletion && !(await storage.renewFileDeletion(entry.claim))) {
+        deletions.delete(scopeKey(entry.claim));
+      }
       throw new Error('File deletion claim could not be released');
     }
   }
@@ -359,6 +376,7 @@ export function createFileProvisionRecovery(): FileProvisionRecovery {
   function stuckSearch(
     key: string,
     scope: FileStorageScope,
+    deletionToken: string,
     uploads: FileSearchUpload[],
     storage: FileDeleteStorage,
   ): StuckSearchUploads {
@@ -366,7 +384,7 @@ export function createFileProvisionRecovery(): FileProvisionRecovery {
       namespaces: [...new Set(uploads.map(({ namespace }) => namespace))],
       async release() {
         for (const { token } of uploads) {
-          if (!(await storage.releaseFileProvision({ ...scope, token }))) {
+          if (!(await storage.releaseFileProvision({ ...scope, token, deletionToken }))) {
             throw new FileProvisionPersistenceError();
           }
         }
@@ -392,6 +410,7 @@ export function createFileProvisionRecovery(): FileProvisionRecovery {
         await releaseDeletion(existing, storage);
         if (existing.hasResult) {
           deletions.delete(key);
+          options.onClaim?.(existing.claim.token, existing.updatedAt);
           return existing.value as T;
         }
       } finally {
@@ -403,7 +422,9 @@ export function createFileProvisionRecovery(): FileProvisionRecovery {
         ...scope,
         updatedAt: file.updatedAt,
         expiredAt: file.expiredAt,
+        ...(file.purgeClaim && { purgeClaim: file.purgeClaim }),
         ...(searchSettledBefore && { searchSettledBefore }),
+        ...(options.unverifiedCodeRef && { unverifiedCodeRef: true }),
         token: randomUUID(),
       }),
       phase: 'acquire',
@@ -416,6 +437,7 @@ export function createFileProvisionRecovery(): FileProvisionRecovery {
     };
     // Register before any adapter runs, including synchronous/reentrant adapters.
     deletions.set(key, entry);
+    let timer: ReturnType<typeof setInterval> | undefined;
     try {
       try {
         await storage.recovery.recover(scope, storage);
@@ -428,11 +450,30 @@ export function createFileProvisionRecovery(): FileProvisionRecovery {
         deletions.delete(key);
         throw new Error('File deletion conflicts with active storage work');
       }
+      entry.updatedAt = acquired.updatedAt;
+      const renew = storage.renewFileDeletion;
+      if (renew) {
+        let renewing = false;
+        timer = setInterval(async () => {
+          if (renewing) return;
+          renewing = true;
+          try {
+            if (!(await renew(entry.claim))) clearInterval(timer);
+          } catch {
+            // Retry on the next tick. Every write still needs this token.
+          } finally {
+            renewing = false;
+          }
+        }, 60_000);
+        timer.unref?.();
+      }
       entry.resumed = acquired.resumed;
       entry.retainDeletion = acquired.resumed;
+      entry.intactAt = acquired.intactAt;
       entry.phase = 'operation';
       let value: T;
       try {
+        options.onClaim?.(entry.claim.token, entry.updatedAt);
         value = await operation(
           (confirmed = true) => {
             entry.retainDeletion = true;
@@ -443,17 +484,20 @@ export function createFileProvisionRecovery(): FileProvisionRecovery {
             entry.retainDeletion = true;
           },
           rememberCompletion ? acquired.complete : undefined,
-          acquired.searchUploads && stuckSearch(key, scope, acquired.searchUploads, storage),
+          acquired.searchUploads &&
+            stuckSearch(key, scope, entry.claim.token, acquired.searchUploads, storage),
         );
       } catch (error) {
         if (
-          entry.retainDeletion &&
           !entry.resumed &&
           !entry.primaryConfirmed &&
           !entry.uncertain &&
           isDefinitiveFileStorageFailure(error)
         ) {
           entry.retainDeletion = false;
+          if (entry.intactAt && error instanceof FileCleanupRefusedError) {
+            entry.restoreIntactAt = entry.intactAt;
+          }
         }
         entry.phase = 'release';
         try {
@@ -472,6 +516,7 @@ export function createFileProvisionRecovery(): FileProvisionRecovery {
       deletions.delete(key);
       return value;
     } finally {
+      clearInterval(timer);
       entry.active = false;
     }
   }

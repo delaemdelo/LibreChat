@@ -14,6 +14,8 @@ const {
   readSandboxImage,
   writeSandboxFile,
 } = require('~/server/services/Files/Code/process');
+const { Types } = require('mongoose');
+const { logger } = require('@librechat/data-schemas');
 const {
   grantOwner,
   checkAccess,
@@ -25,12 +27,14 @@ const {
   createDeploymentSkillMethods,
   createSkillFileSaver,
   createSkillLearningDeps,
+  createSkillUseCheck,
   createSkillManagementFileSaver,
   createSkillStorageResolver,
-  getDeploymentSkillById,
-  isDeploymentSkillFileSource,
-  getDeploymentSkillDownloadStream,
+  getDeploymentSkillIdByName,
+  createSkillStrategies,
   bindToolPlan,
+  createPluginSkills,
+  createArtifactStore,
 } = require('@librechat/api');
 const {
   Permissions,
@@ -39,12 +43,28 @@ const {
   PermissionTypes,
   AgentCapabilities,
 } = require('librechat-data-provider');
-const { checkPermission, grantPermission } = require('~/server/services/PermissionService');
+const {
+  checkPermission,
+  grantPermission,
+  findAccessibleResources,
+} = require('~/server/services/PermissionService');
 const { getFileStrategy } = require('~/server/utils/getFileStrategy');
+const { getAppConfig } = require('~/server/services/Config');
 const db = require('~/models');
 const { deleteSkillForLegacy } = require('~/server/services/Skills/deletion');
 
-const deploymentSkillMethods = createDeploymentSkillMethods({
+const pluginSkills = createPluginSkills({
+  db,
+  logger,
+  findAccessibleResources,
+  getRoleByName: db.getRoleByName,
+  toId: (id) => new Types.ObjectId(id),
+  loadConfig: () => getAppConfig({ baseOnly: true }),
+  store: createArtifactStore({ getFileStrategy, getStrategyFunctions }),
+});
+const findPluginSkillIds = pluginSkills.findSkillIds;
+
+const storedSkillMethods = {
   getSkillById: db.getSkillById,
   getSkillByName: db.getSkillByName,
   listSkillsByAccess: db.listSkillsByAccess,
@@ -53,7 +73,11 @@ const deploymentSkillMethods = createDeploymentSkillMethods({
   getSkillFileByPath: db.getSkillFileByPath,
   updateSkillFileContent: db.updateSkillFileContent,
   updateSkillFileCodeEnvIds: db.updateSkillFileCodeEnvIds,
-});
+};
+/** The operator's skills win over those of plugins, and both over stored ones. */
+const deploymentSkillMethods = createDeploymentSkillMethods(
+  pluginSkills.withSkills(storedSkillMethods),
+);
 
 function getSkillDbMethods() {
   return deploymentSkillMethods;
@@ -63,14 +87,10 @@ function withDeploymentSkillIds(ids = []) {
   return mergeDeploymentSkillIds(ids);
 }
 
-function getSkillStrategyFunctions(source) {
-  if (isDeploymentSkillFileSource(source)) {
-    return {
-      getDownloadStream: (_req, filepath) => getDeploymentSkillDownloadStream(filepath),
-    };
-  }
-  return getStrategyFunctions(source);
-}
+const getSkillStrategyFunctions = createSkillStrategies({
+  getStrategyFunctions,
+  openPluginFile: pluginSkills.openFile,
+});
 
 const resolveSkillStorageForConfig = createSkillStorageResolver({
   getFileStrategy,
@@ -93,20 +113,20 @@ function getSkillManagementFileSaver() {
   return saveSkillManagementFileContent;
 }
 
-function canCreateSkill({ req }) {
+function canCreateSkill({ req, user = req.user }) {
   return checkAccess({
-    req,
-    user: req.user,
+    user,
     permissionType: PermissionTypes.SKILLS,
     permissions: [Permissions.USE, Permissions.CREATE],
     getRoleByName: db.getRoleByName,
   });
 }
 
-function canEditSkill({ req, skillId }) {
+function canEditSkill({ req, skillId, user = req.user }) {
   return checkPermission({
     userId: req.user.id,
-    role: req.user.role,
+    role: user.role,
+    idOnTheSource: user.idOnTheSource,
     resourceType: ResourceType.SKILL,
     resourceId: skillId,
     requiredPermission: PermissionBits.EDIT,
@@ -223,6 +243,7 @@ function buildAgentToolContext({ agent, config }) {
     accessibleMcpServerNames: config.accessibleMcpServerNames,
     accessibleSkillIds: config.accessibleSkillIds,
     activeSkillNames: config.activeSkillNames,
+    skillScope: config.skillScope,
     codeEnvAvailable: config.codeEnvAvailable,
     codeExecutionContext: config.codeExecutionContext,
     skillAuthoringAvailable: config.skillAuthoringAvailable,
@@ -281,6 +302,7 @@ function enrichLoadedToolsWithAgentContext({ result, req, ctx = {}, fallback = {
       accessibleSkillIds: ctx.accessibleSkillIds ?? fallback.accessibleSkillIds,
       skillPrimedIdsByName: ctx.skillPrimedIdsByName ?? fallback.skillPrimedIdsByName,
       activeSkillNames: ctx.activeSkillNames ?? fallback.activeSkillNames,
+      skillScope: ctx.skillScope ?? fallback.skillScope,
       skillAuthoringAvailable,
       fileAuthoringToolNames: ctx.fileAuthoringToolNames ?? fallback.fileAuthoringToolNames,
     },
@@ -289,7 +311,15 @@ function enrichLoadedToolsWithAgentContext({ result, req, ctx = {}, fallback = {
 
 /** Skill-related properties for ToolExecuteOptions (stable references, allocated once). */
 const skillToolDeps = {
+  getDeploymentSkillIdByName,
   getSkillByName: deploymentSkillMethods.getSkillByName,
+  checkSkillUse: createSkillUseCheck({
+    getUserPrincipals: db.getUserPrincipals,
+    hasPermission: db.hasPermission,
+    findPluginSkillIds,
+    getRoleByName: db.getRoleByName,
+    getUserById: db.getUserById,
+  }),
   getAuthorSkillByName,
   createSkill: db.createSkill,
   updateSkill: db.updateSkill,
@@ -346,8 +376,9 @@ function getSkillToolDeps() {
 
 function getSkillLearningDeps() {
   return createSkillLearningDeps(db, canEditSkill, {
+    checkSkillUse: skillToolDeps.checkSkillUse,
     canCreateSkill,
-    getDeploymentSkillById,
+    getDeploymentSkillIdByName,
     skillRevisions: skillToolDeps.skillRevisions,
   });
 }
@@ -358,6 +389,7 @@ module.exports = {
   getSkillManagementFileSaver,
   canAuthorSkillFiles,
   getSkillDbMethods,
+  findPluginSkillIds,
   withDeploymentSkillIds,
   getSkillStrategyFunctions,
   buildAgentToolContext,

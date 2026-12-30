@@ -1,3 +1,4 @@
+const cookieParser = require('cookie-parser');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
@@ -95,6 +96,8 @@ jest.mock('~/server/middleware', () => {
     logHeaders: pass,
     requireSameOrigin: pass,
     loginLimiter: pass,
+    loginRangeLimiter: pass,
+    adminRefreshLimiter: pass,
     validateEmailLogin: pass,
     requireLocalAuth: pass,
     requireJwtAuth: pass,
@@ -144,7 +147,7 @@ const json = (body, status = 200) =>
  * leaves the claim out and a string replaces it.
  */
 function createIdp(metadata) {
-  const idp = { authorization: null, idTokenNonce: undefined };
+  const idp = { authorization: null, tokenRequest: null, idTokenNonce: undefined };
 
   idp.authorize = (location) => {
     const url = new URL(location);
@@ -166,13 +169,15 @@ function createIdp(metadata) {
     }
 
     const body = new URLSearchParams(init.body);
+    idp.tokenRequest = Object.fromEntries(body);
     const verifierChallenge = crypto
       .createHash('sha256')
       .update(body.get('code_verifier') ?? '')
       .digest('base64url');
     if (
       body.get('code') !== 'idp-authorization-code' ||
-      verifierChallenge !== idp.authorization?.code_challenge
+      verifierChallenge !== idp.authorization?.code_challenge ||
+      body.get('redirect_uri') !== idp.authorization?.redirect_uri
     ) {
       return json({ error: 'invalid_grant' }, 400);
     }
@@ -200,9 +205,15 @@ function createIdp(metadata) {
 
 function createApp() {
   const app = express();
+  app.use(cookieParser());
   app.use(express.json());
   app.use(session({ secret: 'openid-session-secret', resave: false, saveUninitialized: false }));
   app.get('/oauth/openid', passport.authenticate('openid', { session: false }));
+  app.get(
+    '/oauth/openid/callback',
+    passport.authenticate('openid', { session: false }),
+    (_req, res) => res.status(200).json({ ok: true }),
+  );
   app.use('/api/admin', adminAuthRouter);
   return app;
 }
@@ -215,7 +226,7 @@ async function signIn(app, idp, codeChallenge) {
 
   const { code, state } = idp.authorize(start.headers.location);
   const exchangeCache = mockCaches.get(CacheKeys.ADMIN_OAUTH_EXCHANGE);
-  const storedChallenge = await exchangeCache.get(`pkce:${state}`);
+  const storedChallenge = await exchangeCache.get(`pkce:openid:${state}`);
   const callback = await agent.get(
     `/api/admin/oauth/openid/callback?code=${code}&state=${encodeURIComponent(state)}`,
   );
@@ -228,7 +239,7 @@ async function signIn(app, idp, codeChallenge) {
   return {
     agent,
     storedChallenge,
-    pendingChallenge: await exchangeCache.get(`pkce:${state}`),
+    pendingChallenge: await exchangeCache.get(`pkce:openid:${state}`),
     exchangeCode: panelCallback.searchParams.get('code'),
   };
 }
@@ -330,6 +341,22 @@ describe('admin OpenID sign-in keeps the admin PKCE challenge', () => {
     });
   });
 
+  it('rejects a callback in a different browser without consuming the initiating browser state', async () => {
+    const idp = createIdp(discovery());
+    await setupOpenId();
+    const app = createApp();
+    const agent = request.agent(app);
+    const start = await agent.get(`/api/admin/oauth/openid?code_challenge=${codeChallenge}`);
+    const { code, state } = idp.authorize(start.headers.location);
+    const callbackPath = `/api/admin/oauth/openid/callback?code=${code}&state=${state}`;
+
+    const wrongBrowser = await request(app).get(callbackPath).expect(302);
+    expect(new URL(wrongBrowser.headers.location).searchParams.get('error')).toBe('auth_failed');
+
+    const initiatingBrowser = await agent.get(callbackPath).expect(302);
+    expect(new URL(initiatingBrowser.headers.location).searchParams.get('code')).toBeTruthy();
+  });
+
   it.each([
     ['leaves the nonce out', null],
     ['carries the nonce of another request', 'another-requests-nonce'],
@@ -419,4 +446,101 @@ describe('admin OpenID sign-in keeps the admin PKCE challenge', () => {
       expect(params.has('prompt')).toBe(false);
     }
   });
+
+  it.each([
+    [
+      'default path',
+      {
+        server: 'https://librechat.example.com',
+        callback: undefined,
+        admin: false,
+        expected: 'https://librechat.example.com/oauth/openid/callback',
+      },
+    ],
+    [
+      'full address equal to the server',
+      {
+        server: 'https://librechat.example.com',
+        callback: 'https://librechat.example.com/oauth/openid/callback',
+        admin: false,
+        expected: 'https://librechat.example.com/oauth/openid/callback',
+      },
+    ],
+    [
+      'full address on another host',
+      {
+        server: 'https://librechat.example.com',
+        callback: 'https://sso.example.org/auth/callback',
+        admin: false,
+        expected: 'https://sso.example.org/auth/callback',
+      },
+    ],
+    [
+      'full address with DOMAIN_SERVER unset',
+      {
+        server: undefined,
+        callback: 'https://sso.example.org/auth/callback',
+        admin: false,
+        expected: 'https://sso.example.org/auth/callback',
+      },
+    ],
+    [
+      'server address with sub path',
+      {
+        server: 'https://librechat.example.com/team/',
+        callback: '/oauth/openid/callback',
+        admin: false,
+        expected: 'https://librechat.example.com/team/oauth/openid/callback',
+      },
+    ],
+    [
+      'admin sign-in',
+      {
+        server: 'https://librechat.example.com/team/',
+        callback: 'https://sso.example.org/auth/callback',
+        admin: true,
+        expected: 'https://librechat.example.com/team/api/admin/oauth/openid/callback',
+      },
+    ],
+  ])(
+    'sends the same redirect_uri in authorization and token exchange for %s',
+    async (_label, { server, callback, admin, expected }) => {
+      const savedServer = process.env.DOMAIN_SERVER;
+      const savedCallback = process.env.OPENID_CALLBACK_URL;
+      if (server === undefined) {
+        delete process.env.DOMAIN_SERVER;
+      } else {
+        process.env.DOMAIN_SERVER = server;
+      }
+      if (callback === undefined) {
+        delete process.env.OPENID_CALLBACK_URL;
+      } else {
+        process.env.OPENID_CALLBACK_URL = callback;
+      }
+
+      try {
+        const idp = createIdp(discovery(['S256']));
+        if (!(await setupOpenId())) {
+          throw new Error('OpenID discovery against the stub IdP failed');
+        }
+        const agent = request.agent(createApp());
+        const startPath = admin
+          ? `/api/admin/oauth/openid?code_challenge=${codeChallenge}`
+          : '/oauth/openid';
+        const start = await agent.get(startPath).expect(302);
+        const { code, state } = idp.authorize(start.headers.location);
+
+        const callbackBase = admin ? '/api/admin/oauth/openid/callback' : '/oauth/openid/callback';
+        const query = state ? `code=${code}&state=${encodeURIComponent(state)}` : `code=${code}`;
+        const callbackRes = await agent.get(`${callbackBase}?${query}`);
+
+        expect(idp.authorization.redirect_uri).toBe(expected);
+        expect(idp.tokenRequest.redirect_uri).toBe(idp.authorization.redirect_uri);
+        expect(callbackRes.status).toBe(admin ? 302 : 200);
+      } finally {
+        process.env.DOMAIN_SERVER = savedServer;
+        process.env.OPENID_CALLBACK_URL = savedCallback;
+      }
+    },
+  );
 });

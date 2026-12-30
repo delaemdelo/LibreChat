@@ -233,6 +233,11 @@ export type ParsedServerConfig = MCPOptions & {
    * stored config remains safe if the author's role is downgraded.
    */
   author?: string;
+  /**
+   * The agent whose own key this copy of the configuration is used with; see `bindAgentKey`. It is
+   * set for one run and never stored. `allowed` says whether agents may have keys at all.
+   */
+  agentKey?: { agentId: string; allowed: boolean };
 };
 
 export type AddServerResult = {
@@ -290,6 +295,10 @@ export interface ProgramStart {
   user?: Partial<IUser>;
   /** What to run, with all settings filled in. */
   server: StdioServerParameters;
+  /** The variables that its settings give it, without those of this process in `server`. */
+  env?: Record<string, string>;
+  /** Whether its settings name a value of the person, of their sign-in or of the chat. */
+  personal: boolean;
   values: ProgramValues;
 }
 
@@ -492,6 +501,8 @@ export type UserMCPConnectionOptions = UserConnectionContext &
 export interface ToolDiscoveryOptions {
   serverName: string;
   user?: IUser;
+  /** Pre-resolved config (for example an agent-keyed config) preserved across discovery fallback. */
+  serverConfig?: ParsedServerConfig;
   flowManager?: FlowStateManager<o.MCPOAuthTokens | null>;
   tokenMethods?: TokenMethods;
   signal?: AbortSignal;

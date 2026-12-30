@@ -435,17 +435,25 @@ export type TrashPage = FilePage<TrashedFile> & {
   total?: number;
 };
 
+export type AgentFileEntry = TFile | (Pick<TFile, 'file_id' | 'filename'> & { trashed: true });
+
 export type TrashedFile = Pick<
   TFile,
   'file_id' | 'filename' | 'originalName' | 'bytes' | 'type' | 'context'
 > & {
   trashedAt: string;
   purgeAfter: string;
+  /** Set once deleting for good has started: still running, or failed. */
+  deletion?: 'running' | 'failed';
+  /** Set when a failed purge can still be restored after reuse and backing storage verification. */
+  restorable?: boolean;
+  /** Set when a failed purge could not be verified within the list budget; Restore verifies on demand. */
+  unverified?: boolean;
 };
 
 /** Why an account was kept: some of its files could not be removed. */
 export type AccountFilesFailure = {
-  code: 'ACCOUNT_FILES_LOCKED' | 'ACCOUNT_FILES_NOT_DELETED';
+  code: 'ACCOUNT_FILES_LOCKED' | 'ACCOUNT_FILES_NOT_DELETED' | 'ACCOUNT_FILES_BLOCKED';
   /** All affected files; `filenames` lists only the first few. */
   count: number;
   filenames: string[];
@@ -458,9 +466,16 @@ export type DeleteFilesResponse = {
   result?: Record<string, unknown>;
   deletedFileIds?: string[];
   failedFileIds?: string[];
+  /** Files moved to Trash instead of being deleted. */
+  trashedFileIds?: string[];
   /** The failed files that an upload still holds. */
   lockedFiles?: FileLock[];
+  /** The failed files this server is not set up to delete. An administrator has to act. */
+  blockedFileIds?: string[];
 };
+
+/** Why a file in Trash was not deleted, when only an administrator can change that. */
+export type TrashPurgeFailure = { code: 'FILE_CLEANUP_BLOCKED' };
 
 /** A file that is kept because an upload still holds it. */
 export type FileLock = {

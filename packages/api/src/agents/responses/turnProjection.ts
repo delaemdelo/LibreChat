@@ -4,7 +4,7 @@ import type {
   StoredResponseRecord,
   ResponseTerminalReceipt,
 } from '@librechat/data-schemas';
-import type { ResponseFileCipherFactory } from '../remote/fileCipher';
+import type { OwnerTextFactory } from '~/protection/private/owner';
 import type { ResponseTurnIntent } from './foreground';
 import type { InternalMessage } from './service';
 import type { Response } from './types';
@@ -14,6 +14,7 @@ import { projectResponseInputContent } from './persistence';
 import { readBackgroundFileRequest } from './fileRequest';
 import { convertInputToMessages } from './service';
 import { storedFinishReason } from './segments';
+import { submittedFiles } from './replayItem';
 
 function isServerNameMap(value: unknown): value is Record<string, string> {
   if (value == null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -21,11 +22,11 @@ function isServerNameMap(value: unknown): value is Record<string, string> {
 }
 
 /** Rebuild canonical writes from immutable request/receipt bytes, without a live request closure. */
-export function projectCanonicalResponseTurn(
+export async function projectCanonicalResponseTurn(
   record: StoredResponseRecord,
   receipt: ResponseTerminalReceipt,
-  getFileCipher?: ResponseFileCipherFactory,
-): ResponseTurnWrites | undefined {
+  getOwnerText?: OwnerTextFactory,
+): Promise<ResponseTurnWrites | undefined> {
   if (!receipt.turnJSON) return undefined; // Failures before turn preparation have no history to materialize.
   const intent = JSON.parse(receipt.turnJSON) as ResponseTurnIntent;
   if (
@@ -40,7 +41,7 @@ export function projectCanonicalResponseTurn(
     (intent.attachments !== undefined && !Array.isArray(intent.attachments))
   )
     throw new Error('Response turn projection identity changed');
-  const request = readBackgroundFileRequest(record, getFileCipher);
+  const request = await readBackgroundFileRequest(record, getOwnerText);
   const inputs = convertInputToMessages(request.input, intent.version === 1 ? 1 : 2);
   // A pause has stored them, so a run that is resumed or stopped after it brings none.
   const stored = record.resume != null || record.review != null;
@@ -58,7 +59,8 @@ export function projectCanonicalResponseTurn(
       !layout.messageId ||
       !layout.parentMessageId ||
       (index > 0 && layout.parentMessageId !== intent.inputs[index - 1].messageId) ||
-      (layout.mcpServerNames !== undefined && !isServerNameMap(layout.mcpServerNames))
+      (layout.mcpServerNames !== undefined && !isServerNameMap(layout.mcpServerNames)) ||
+      (layout.contextUpdates !== undefined && !Array.isArray(layout.contextUpdates))
     )
       throw new Error('Response input ancestry changed');
     const message: InternalMessage = inputs[index];
@@ -73,8 +75,10 @@ export function projectCanonicalResponseTurn(
     return {
       messageId: layout.messageId,
       ...(layout.sentAt && { createdAt: new Date(layout.sentAt) }),
+      ...(layout.contextUpdates && { contextUpdates: layout.contextUpdates }),
       ...(intent.version === 3 &&
         layout.responseFileReplay && { responseFileReplay: layout.responseFileReplay }),
+      ...(message[submittedFiles] && { namedFiles: message[submittedFiles] }),
       parentMessageId: layout.parentMessageId,
       conversationId: record.conversationId,
       isCreatedByUser: message.role === 'user',

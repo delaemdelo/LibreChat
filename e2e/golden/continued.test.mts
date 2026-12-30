@@ -9,8 +9,9 @@ import { at, text } from './json.mts';
 import { Chat } from './chat.mts';
 
 /**
- * A chat that began in the browser goes on through the Responses API. The model reads the earlier
- * messages as it does when the chat goes on in the browser: with their files and quotes.
+ * A chat that began in the browser goes on through the Responses API, or the other way round. The
+ * model reads the earlier messages as it does when the whole chat is held in the browser: with
+ * their text, files and quotes.
  */
 const harness = setup({ replicated: true, labelled: true });
 const chat = new Chat(harness);
@@ -143,6 +144,90 @@ for (const [name, { turn, reads }] of Object.entries(cases)) {
     assert.equal(at(asked, 'content') ?? null, null);
     assert.ok(text(body, 'id'));
   });
+}
+
+/** The part of an API request that names an uploaded file. */
+const part = ({ file_id, type }: Json): Json => ({
+  type: String(type).startsWith('image/') ? 'input_image' : 'input_file',
+  file_id,
+});
+/** What stands for a file in a stored API question. */
+const STAND_IN = /\[(Image|File: [^\]]*)\]/;
+
+/** The text and the files of the only question so far. */
+function question(): { words: string; files: unknown[] } {
+  const [{ content }] = earlier();
+  const parts =
+    typeof content === 'string' ? [{ type: 'text', text: content }] : (content as Json[]);
+  const texts = parts.filter(({ type }) => type === 'text').map((entry) => text(entry, 'text'));
+  return {
+    words: texts.join('\n'),
+    files: parts.filter(({ type }) => type !== 'text'),
+  };
+}
+
+for (const [name, { turn, reads }] of Object.entries(cases)) {
+  if (name === 'a quote') continue;
+  test(`${name} of an earlier API message, in the browser`, { timeout }, async () => {
+    const seen: Record<string, unknown> = {};
+    for (const begun of ['web', 'API']) {
+      harness.provider.clear();
+      const run = new Case(harness);
+      const agent = await run.agent('main');
+      run.script('main', { text: ['Read'] }, { text: ['Web'] });
+      const files = (await turn(agent)).files as Json[];
+      let last: Json;
+      if (begun === 'web') {
+        const { started } = await chat.run(chat.turn(agent, 'Look at this', { files }));
+        const { conversation } = started;
+        last = {
+          conversationId: conversation,
+          parentMessageId: (await chat.last(conversation)).reply,
+        };
+      } else {
+        const content = [{ type: 'input_text', text: 'Look at this' }, ...files.map(part)];
+        const sent = { model: agent, store: true, input: [{ role: 'user', content }] };
+        const { status, body } = await remote.post('responses', sent);
+        assert.equal(status, 200, JSON.stringify(body));
+        const messageId = text(body, 'id');
+        const row = await harness.store.db.collection('messages').findOne({ messageId });
+        last = { conversationId: text(row, 'conversationId'), parentMessageId: messageId };
+      }
+      await chat.run(chat.turn(agent, 'And now?', last));
+      assert.match(JSON.stringify(earlier()), reads);
+      seen[begun] = question();
+    }
+    assert.match(JSON.stringify(seen.API), /Look at this/);
+    assert.deepEqual(seen.API, seen.web);
+  });
+
+  test(
+    `${name} of an earlier API message that was deleted, in the browser`,
+    { timeout },
+    async () => {
+      harness.provider.clear();
+      const run = new Case(harness);
+      const agent = await run.agent('main');
+      run.script('main', { text: ['Read'] }, { text: ['Web'] });
+      const [file] = (await turn(agent)).files as Json[];
+      const content = [{ type: 'input_text', text: 'Look at this' }, part(file)];
+      const sent = { model: agent, store: true, input: [{ role: 'user', content }] };
+      const { status, body } = await remote.post('responses', sent);
+      assert.equal(status, 200, JSON.stringify(body));
+      const messageId = text(body, 'id');
+      const row = await harness.store.db.collection('messages').findOne({ messageId });
+      const { file_id, filepath } = file;
+      await harness.client.expect('/api/files', {
+        token: harness.owner.token,
+        method: 'DELETE',
+        body: { files: [{ file_id, filepath }] },
+      });
+      const conversationId = text(row, 'conversationId');
+      await chat.run(chat.turn(agent, 'And now?', { conversationId, parentMessageId: messageId }));
+      assert.doesNotMatch(JSON.stringify(earlier()), reads);
+      assert.match(question().words, STAND_IN);
+    },
+  );
 }
 
 /** The hints that the model was given with its one request for a summary. */

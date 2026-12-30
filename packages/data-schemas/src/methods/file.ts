@@ -32,12 +32,18 @@ import type {
 } from '~/types/file';
 import type { IChatProject, IChatProjectDocument, ProjectFileRef } from '~/types';
 import type { ReleaseResult } from './retentionFiles';
+import {
+  findChatFileIds,
+  findReusedFiles,
+  findUsedFileIds,
+  isPurgeDeferredByReuse,
+} from './usedFiles';
 import { buildCursorPredicate, decodeFileCursor, encodeFileCursor } from './fileCursor';
 import { matchProjectFiles, projectFileRefs } from '~/utils/projectFiles';
 import { fileContentUpdate, writesFileContent } from './fileContent';
-import { findChatFileIds, findUsedFileIds } from './usedFiles';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { escapeRegExp, matchStoredURL } from '~/utils/string';
+import { holdFiles, NOT_DELETING_FILTER } from './fileHolds';
 import { readResponseArtifactCatalog } from './artifacts';
 import { detachPurgedMessageFile } from './messageFiles';
 import { createFileTrashMethods } from './fileTrash';
@@ -63,6 +69,7 @@ export type WorkspaceImportRecord = {
 };
 
 export type ClearFileEmbeddingsParams = {
+  deletionToken?: string;
   file_id: string;
   userId: string;
   tenantId?: string | null;
@@ -374,7 +381,7 @@ const DETACH_ATTEMPTS = 8;
 const FILE_USAGE_BATCH_SIZE = 100;
 
 function fileUsageFilter(file_id: string, owner?: FileOwnerScope): QueryFilter<IMongoFile> {
-  return withOwnerScope({ file_id, trashedAt: null }, owner);
+  return withOwnerScope({ file_id, trashedAt: null, ...NOT_DELETING_FILTER }, owner);
 }
 
 function fileUsageUpdate(inc: number) {
@@ -577,6 +584,11 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
   getExpiredFiles: (limit?: number, options?: ExpiredFileQueryOptions) => Promise<IMongoFile[]>;
   incrementFileDeletionAttempts: (file_id: string) => Promise<number>;
   deferExpiredFile: (file_id: string, deletionRetryAt: Date) => Promise<void>;
+  holdFiles: (
+    fileIds: string[],
+    scope: { user: string; tenantId?: string | null },
+    holder?: { expiredAt?: Date | null },
+  ) => Promise<number>;
   releaseHeldFiles: (limit?: number, options?: ExpiredFileQueryOptions) => Promise<ReleaseResult>;
   getToolFilesByIds: (
     fileIds: string[],
@@ -1655,6 +1667,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     file_id: { $in: fileIds },
     user: owner.userId,
     $and: [{ tenantId: owner.tenantId ?? null }],
+    ...NOT_DELETING_FILTER,
   });
 
   /**
@@ -1924,6 +1937,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     const File = mongoose.models.File as Model<IMongoFile>;
     /* Tenant middleware adds its own predicate; it must not replace the snapshot scope. */
     const query: QueryFilter<IMongoFile> = {
+      ...(data.deletionToken && { 'storageOperations.deleting': data.deletionToken }),
       file_id: data.file_id,
       user: data.userId,
       $and: [{ tenantId: data.tenantId ?? null }],
@@ -2009,6 +2023,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
           ]
         : [];
     const query: QueryFilter<IMongoFile> = {
+      ...(data.deletionToken && { 'storageOperations.deleting': data.deletionToken }),
       file_id: data.file_id,
       user: data.userId,
       $and: [{ tenantId: data.tenantId ?? null }],
@@ -2058,7 +2073,8 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
   async function isFileStorageClean(data: FileStorageCleanupParams): Promise<boolean> {
     const File = mongoose.models.File as Model<IMongoFile>;
     const filter = fileStorageCleanupFilter(data);
-    delete filter['storageOperations.deleting'];
+    if (data.deletionToken) filter['storageOperations.deleting'] = data.deletionToken;
+    else delete filter['storageOperations.deleting'];
     if ((await File.exists(filter)) != null) return true;
     if (
       !data.allowMissingFileRecord ||
@@ -2412,6 +2428,10 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         if (!file) throw new Error('Missing file deletion snapshot');
         return {
           file_id: id,
+          deletionToken: file.deletionToken,
+          // Text-only files skip the storage claim.
+          ...(file.source === FileSources.text &&
+            file.purgeClaim && { purgeClaim: file.purgeClaim }),
           userId: file.user?.toString() ?? options.userId,
           tenantId: file.tenantId,
           updatedAt: file.updatedAt,
@@ -2420,10 +2440,38 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
           embeddedEntities: file.metadata?.embeddedEntities,
         };
       });
-      const deleteQuery = { $or: scopes.map(fileStorageCleanupFilter) };
+      // Storage is released before batch finalization. Only its last successful owner may finish.
+      const deleteQuery = {
+        $or: scopes.map((scope) => ({
+          ...fileStorageCleanupFilter(scope),
+          'storageOperations.deletionReceipt': scope.deletionToken ?? null,
+          ...(scope.purgeClaim && {
+            purgeStartedAt: scope.purgeClaim.startedAt,
+            usage: scope.purgeClaim.usage,
+          }),
+        })),
+      };
       const candidates = await File.find(deleteQuery)
-        .select({ _id: 1, file_id: 1, user: 1, tenantId: 1, trashedAt: 1 })
-        .lean<Pick<IMongoFile, '_id' | 'file_id' | 'user' | 'tenantId' | 'trashedAt'>[]>();
+        .select(
+          'file_id user tenantId trashedAt trashUsage trashUsageAt expiredAt trashUploadExpiry',
+        )
+        .lean<IMongoFile[]>();
+      for (const file of candidates) {
+        const snapshot = snapshots.get(file.file_id);
+        if (!snapshot?.purgeClaim || snapshot.source !== FileSources.text) continue;
+        const candidate = { ...file, user: file.user.toString() };
+        const reused = await findReusedFiles(mongoose, [candidate], file.tenantId ?? null);
+        if (
+          isPurgeDeferredByReuse(
+            candidate,
+            reused,
+            snapshot.purgeClaim.startedAt,
+            snapshot.purgeClaim.retentionMs,
+          )
+        ) {
+          return { deletedCount: 0, deletedFileIds: [], failedFileIds: [...ids] };
+        }
+      }
       for (const file of candidates) {
         if (file.trashedAt) await detachPurgedMessageFile(mongoose, file);
       }
@@ -2598,6 +2646,8 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     const filter = withOwnerScope(
       {
         file_id: { $in: [...new Set(fileIds)] },
+        trashedAt: null,
+        ...NOT_DELETING_FILTER,
         expiresAt: { $exists: true },
         createdAt: { $exists: true },
       },
@@ -2618,7 +2668,12 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
       return [
         {
           updateOne: {
-            filter: { _id: file._id, expiresAt: { $exists: true, $lt: next } },
+            filter: {
+              _id: file._id,
+              trashedAt: null,
+              ...NOT_DELETING_FILTER,
+              expiresAt: { $exists: true, $lt: next },
+            },
             update: { $set: { expiresAt: next } },
           },
         },
@@ -2684,6 +2739,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     getExpiredFiles,
     incrementFileDeletionAttempts,
     deferExpiredFile,
+    holdFiles: (fileIds, scope, holder = {}) => holdFiles(mongoose, fileIds, scope, holder),
     releaseHeldFiles: (limit, options) => releaseHeldFiles(mongoose, { limit, now: options?.now }),
     getToolFilesByIds,
     getAgentUploadIds,

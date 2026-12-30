@@ -1,4 +1,4 @@
-import { ContentTypes, getPendingToolApproval } from 'librechat-data-provider';
+import { ContentTypes } from 'librechat-data-provider';
 import type {
   Agents,
   PartMetadata,
@@ -14,6 +14,7 @@ import type {
 } from 'librechat-data-provider';
 import type { SubagentProgress } from './state';
 import { REDACTED_REASONING_MARKER } from './redaction';
+import { getCallPause } from '../../core/pending';
 
 export type ChildActivityItem =
   | Extract<SubagentActivityItem, { type: 'steer' }>
@@ -42,6 +43,7 @@ export type ChildActivityItem =
       toolExecutionDurationMs?: number;
       inputValidationError?: true;
       approval?: Agents.ToolCall['approval'];
+      inputs?: Agents.ToolCall['inputs'];
       inputTruncated?: boolean;
       outputTruncated?: boolean;
     }
@@ -100,6 +102,33 @@ type ContentToolCall = {
   toolExecutionDurationMs?: number;
   inputValidationError?: true;
   approval?: Agents.ToolCall['approval'];
+  inputs?: Agents.ToolCall['inputs'];
+};
+
+/** What tools asked and were told. An open question is not part of a transcript: it is drawn from
+ *  the pause itself (`NestedInputs`), so that it shows once. */
+const getAnsweredInputs = (
+  { inputs }: Pick<ContentToolCall, 'inputs'>,
+  approvalVisibility: 'visible' | 'hidden',
+): Agents.ToolCall['inputs'] => {
+  if (inputs == null || approvalVisibility === 'hidden') return undefined;
+  const answered = inputs.filter(({ answer }) => answer != null);
+  if (answered.length === inputs.length) return inputs;
+  return answered.length > 0 ? answered : undefined;
+};
+
+/**
+ * The approval of a call. A transcript that cannot answer one still shows what was decided: the
+ * call reads "not run" by it. The request itself, with its id, text and choices, is left out.
+ */
+const getShownApproval = (
+  { approval }: Pick<ContentToolCall, 'approval'>,
+  approvalVisibility: 'visible' | 'hidden',
+): Agents.ToolCall['approval'] => {
+  if (approvalVisibility === 'visible') return approval;
+  return approval?.decision == null
+    ? undefined
+    : { actionId: '', allowed_decisions: [], decision: approval.decision };
 };
 
 const contentPartsToActivity = (
@@ -182,7 +211,9 @@ const contentPartsToActivity = (
       (part as { runStepStatus?: PartMetadata['runStepStatus'] }).runStepStatus ??
       tool.runStepStatus;
     const waitingForApproval =
-      getPendingToolApproval(tool) != null && (tool.progress ?? 0) < 1 && runStepStatus == null;
+      getCallPause(tool) != null && (tool.progress ?? 0) < 1 && runStepStatus == null;
+    const inputs = getAnsweredInputs(tool, approvalVisibility);
+    const approval = getShownApproval(tool, approvalVisibility);
     const completed = !waitingForApproval && ((tool.progress ?? 0) >= 1 || tool.output != null);
     return [
       {
@@ -203,9 +234,8 @@ const contentPartsToActivity = (
           ? {}
           : { toolExecutionDurationMs: tool.toolExecutionDurationMs }),
         ...(tool.inputValidationError === true ? { inputValidationError: true } : {}),
-        ...(tool.approval == null || approvalVisibility === 'hidden'
-          ? {}
-          : { approval: tool.approval }),
+        ...(approval == null ? {} : { approval }),
+        ...(inputs == null ? {} : { inputs }),
       },
     ];
   });
@@ -309,7 +339,8 @@ const liveStatus = ({
   return isSubmitting ? 'running' : 'cancelled';
 };
 
-/** Keep standard metadata and sharing; public nested transcripts must not expose approvals. */
+/** Keep standard metadata and sharing; public nested transcripts must not expose approvals or
+ *  what tools asked and were answered. No transcript has the open question of a tool. */
 export const standardContent = (
   content: TMessageContentParts[],
   approvalVisibility: 'visible' | 'hidden',
@@ -350,12 +381,15 @@ export const standardContent = (
       replace(frame, index, { ...part, think: '', reasoning_unavailable: true });
       continue;
     }
-    if (part.type !== ContentTypes.TOOL_CALL || approvalVisibility !== 'hidden') continue;
+    if (part.type !== ContentTypes.TOOL_CALL) continue;
     const tool = part.tool_call as FullToolCall;
     if (tool == null) continue;
-    if (tool.approval != null) {
-      const { approval: _approval, ...visibleTool } = tool;
-      replace(frame, index, { ...part, tool_call: visibleTool } as TMessageContentParts);
+    const approval = getShownApproval(tool, approvalVisibility);
+    const inputs = getAnsweredInputs(tool, approvalVisibility);
+    if (tool.approval !== approval || tool.inputs !== inputs) {
+      const { approval: _approval, inputs: _inputs, ...call } = tool;
+      const tool_call = { ...call, ...(approval && { approval }), ...(inputs && { inputs }) };
+      replace(frame, index, { ...part, tool_call } as TMessageContentParts);
     }
     if (tool.subagent_content != null) {
       stack.push({ source: tool.subagent_content, result: tool.subagent_content, index: 0 });

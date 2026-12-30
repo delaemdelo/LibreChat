@@ -3,6 +3,7 @@ import { Constants, ContentTypes } from 'librechat-data-provider';
 import { ToolMessage } from '@librechat/agents/langchain/messages';
 import type { FunctionCallItem, FunctionCallOutputItem } from './types';
 import type { StoredResponseMessage } from './persistence';
+import type { SubagentBuffer } from '../aggregation';
 import {
   selectStoredResponse,
   selectResponseHistory,
@@ -11,6 +12,7 @@ import {
   projectResponseInputContent,
   resolveResponseContinuation,
 } from './persistence';
+import { responseForwards, responseInputs, responseSubagents } from './types';
 import { buildRunToolSet } from '../tools';
 
 describe('Responses assistant history projection', () => {
@@ -53,6 +55,75 @@ describe('Responses assistant history projection', () => {
     expect(completed.content[0]).toMatchObject({
       tool_call: { output: '', runStepStatus: 'completed', clientToolCall: true },
     });
+  });
+
+  it('stores a call that went through the dispatcher tool as the model made it', () => {
+    const args = JSON.stringify({ name: 'lookup', arguments: '{"q":1}' });
+    const dispatched = { name: 'lookup', args: '{"q":1}' };
+    const ids = { call_id: 'call', status: 'completed' as const };
+    const { content } = projectResponseMessage({
+      status: 'completed',
+      output: [
+        { ...ids, type: 'function_call', id: 'fc', name: 'lookup', arguments: '{"q":1}' },
+        { ...ids, type: 'function_call_output', id: 'fco', output: 'found' },
+      ],
+      [responseForwards]: new Map([['call', { args, dispatched }]]),
+    });
+    expect(content[0]).toMatchObject({
+      tool_call: { id: 'call', name: 'call_tool', args, dispatched, output: 'found' },
+    });
+  });
+
+  it('stores what a tool asked and what the owner answered under its call', () => {
+    const inputs = [
+      {
+        actionId: 'action',
+        form: { server: 'calendar', questions: [] },
+        answer: { replies: { day: { action: 'accept' as const, content: { day: 'Monday' } } } },
+      },
+    ];
+    const response = {
+      status: 'completed' as const,
+      output: [
+        {
+          type: 'function_call' as const,
+          id: 'fc',
+          call_id: 'call',
+          name: 'book',
+          arguments: '{}',
+          status: 'completed' as const,
+        },
+        {
+          type: 'function_call_output' as const,
+          id: 'fco',
+          call_id: 'call',
+          output: 'booked',
+          status: 'completed' as const,
+        },
+      ],
+      [responseInputs]: new Map([['call', inputs]]),
+    };
+    expect(projectResponseMessage(response).content[0]).toMatchObject({
+      tool_call: { id: 'call', inputs },
+    });
+    expect(JSON.stringify(response)).not.toContain('Monday');
+
+    const below = {
+      type: ContentTypes.TOOL_CALL,
+      tool_call: { id: 'below', name: 'book', args: '{}', output: 'booked' },
+    };
+    const delegated = {
+      ...response,
+      output: [{ ...response.output[0], name: Constants.SUBAGENT }, response.output[1]],
+      [responseInputs]: new Map([['below', inputs]]),
+      [responseSubagents]: new Map([['call', { contentParts: [below] } as SubagentBuffer]]),
+    } as Parameters<typeof projectResponseMessage>[0];
+    const [saved] = projectResponseMessage(delegated).content;
+    expect(saved).toMatchObject({
+      tool_call: { id: 'call', subagent_content: [{ tool_call: { id: 'below', inputs } }] },
+    });
+    expect(saved).not.toHaveProperty('tool_call.inputs');
+    expect(JSON.stringify(delegated)).not.toContain('Monday');
   });
 
   it('adds lifecycle metadata to stored replay pairs without changing provider input or text', () => {

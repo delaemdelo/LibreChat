@@ -63,10 +63,12 @@ import { extractManualSkills, injectSkillPrimes } from '../skills';
 import { collectModelBoundAgentFiles } from '../hitl/inspection';
 import { reportLocatorTraversalFailure } from '~/app/metrics';
 import { resolveChatConversationId } from '../openai/output';
+import { keepStartNotes, startStored } from '../hooks/start';
 import { showSentReasoning } from '../openai/sentReasoning';
 import { createRemoteRunFailure } from '../failures/remote';
 import { createMCPRuntimeRequestBody } from '~/mcp/request';
 import { waitForAgentExecutionWrites } from './lifecycle';
+import { admitRemoteMessage, withNotes } from './message';
 import { shouldReplayReasoningContent } from '../run';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { convertMessages } from '../openai/service';
@@ -79,6 +81,7 @@ import { resolveA2ARequestTurn } from '../a2a';
 import { setUpRemoteAgentRun } from './setup';
 import { getModelEndUsage } from '../usage';
 import { buildRunToolSet } from '../tools';
+import { createRunTasks } from './tasks';
 import { executeAgentRun } from './host';
 
 const LOG_PREFIX = '[OpenAI API]';
@@ -368,6 +371,32 @@ export async function runRemoteChat(
         );
       }
       const { agent, runtime, codeEnvironmentDecision } = admission.value;
+      const asked = await admitRemoteMessage(
+        {
+          messages: request.messages,
+          userId: principal.userId,
+          sessionId: conversationId,
+          start:
+            request.conversation_id == null
+              ? { isDue: async () => true }
+              : startStored(deps.db, principal.userId, conversationId),
+        },
+        { filters: appConfig?.filters, messageFilter: { pii: legacyPii } },
+      );
+      if (!asked.ok) {
+        const { message, code } = asked.body;
+        return output.error(asked.status, message, 'invalid_request_error', code);
+      }
+      /** The caller sends the history, which does not have what plugins said. */
+      const pluginContext =
+        request.conversation_id != null
+          ? await keepStartNotes(
+              asked.pluginContext ?? [],
+              [],
+              () => deps.db.findStartNotes(principal.userId, conversationId),
+              { filters: appConfig?.filters, messageFilter: { pii: legacyPii } },
+            )
+          : asked.pluginContext;
       const a2aTurn = resolveA2ARequestTurn(agent, appConfig?.endpoints?.agents, request);
 
       const parentMessageId = request.parent_message_id ?? null;
@@ -425,7 +454,7 @@ export async function runRemoteChat(
       );
       const {
         primaryConfig,
-        readMemories,
+        memories,
         modelBoundAgents,
         agentToolContexts,
         handoffAgentConfigs,
@@ -467,6 +496,7 @@ export async function runRemoteChat(
         await prepareRemoteChatPrompt(
           {
             messages: request.messages,
+            pluginContext,
             replaysReasoning,
             onSkillPrimed: setup.turnUsage?.skill,
             primaryConfig,
@@ -502,7 +532,7 @@ export async function runRemoteChat(
         applyContext,
         {
           runAgents,
-          readMemories,
+          readMemories: memories.read,
           mcpManager,
           configServers,
           user: services.user,
@@ -536,6 +566,7 @@ export async function runRemoteChat(
         signal: execution.signal,
       });
       const { tracker, projection } = completion;
+      const messages = withNotes(request.messages, asked.pluginContext);
       if (isStreaming) {
         output.beginStream();
 
@@ -574,6 +605,14 @@ export async function runRemoteChat(
         conversationId,
         requestBody,
         logPrefix: LOG_PREFIX,
+        tasks: createRunTasks({
+          runId: responseId,
+          userId: principal.userId,
+          conversationId,
+          signal: execution.signal,
+          agents: runAgents,
+          appConfig,
+        }),
       };
       const toolExecuteOptions = helpers.createRemoteToolOptions(
         step,
@@ -635,6 +674,7 @@ export async function runRemoteChat(
       const turnSkills = await services.primeSkills({
         ...collectTurnSkills(primaryConfig),
         signal: execution.signal,
+        agentId: primaryConfig.id,
         accessibleSkillIds,
         executionProfiles: collectCodeExecutionProfileRoutes(runAgents, {
           userId: principal.userId,
@@ -659,12 +699,14 @@ export async function runRemoteChat(
             terminalRunError: failure,
             onTraversalFailure: reportLocatorTraversalFailure,
             resolvedFiles: modelBoundFiles,
+            onAllowed: completion.ask && (() => completion.ask?.(execution, messages)),
           }),
           collectedUsage,
           meter,
+          ...(request.store === true && { subagents: new Map() }),
           options: { ...projection.runOptions, a2aTurn },
           sdkFiles: sdkFiles?.session,
-          settleUsage: helpers.createRemoteUsageSettlement(step, services, deps),
+          settlement: helpers.createRemoteUsageSettlement(step, services, deps, collectedUsage),
         },
         services,
       );
@@ -675,7 +717,11 @@ export async function runRemoteChat(
 
       const usage = helpers.buildCompletionUsage(collectedUsage);
 
-      const result = await completion.complete(usage, finish, run.readUsage());
+      const result = await completion.complete(usage, finish, {
+        messages,
+        record: run.readUsage(),
+        subagents: run.readSubagents(),
+      });
 
       // Finalize response
       const duration = Date.now() - receivedAt;

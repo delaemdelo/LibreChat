@@ -1,6 +1,7 @@
 import express from 'express';
 import { createServer } from 'node:http';
 import { generateKeyPairSync } from 'node:crypto';
+import { exportCommandSecretsKey } from '@librechat/code/secrets';
 import { AuthTypeEnum, ErrorTypes, PermissionBits } from 'librechat-data-provider';
 import type { IAction, IAgent, IUser } from '@librechat/data-schemas';
 import type { AddressInfo } from 'node:net';
@@ -10,22 +11,34 @@ import type { RunSecretDependencies } from './secret';
 import type { RunFindDependencies } from './find';
 import type { RunTicketClaims } from './ticket';
 import type { RunSecrets } from './context';
+import { createPrivateTextCipher, createUserTextCipher } from '~/protection/private/crypto';
+import { createOwnerTextFactory, createTextKeyReader, deriveRunKeys } from './keys';
+import { createServerKeyReader, digestServerTarget } from '../credentials/server';
+import { createUserTextKeys, derivePurposeKey } from '~/protection/private/keys';
 import { getRunSecrets, nameRunProject, withRunTicket } from './context';
+import { createMemoryTextKeys } from '~/protection/private/keys.helper';
+import { AgentCredentialError } from '~/agents/credentials/errors';
+import { createAgentSecretReader } from '../credentials/store';
+import { createRunSecrets, RUN_SECRET_PATH } from './secret';
+import { encryptCredential } from '~/crypto/credentials';
 import { encryptSensitiveValue } from '~/actions/crypto';
 import { ToolValueNotFoundError } from '~/tools/value';
 import { openActionMetadata } from '~/actions/tokens';
 import { generateRagToken } from '~/crypto/jwt';
 import { createRunQueueRouter } from './queue';
-import { createRunSecrets } from './secret';
 import { createRunAsker } from './question';
 import { mintRunTicket } from './ticket';
-import { deriveRunKeys } from './keys';
 
-jest.mock('@librechat/data-schemas', () => ({
-  ...jest.requireActual('@librechat/data-schemas'),
-  encryptV2: async (value: string) => `sealed:${value}`,
-  decryptV2: async (value: string) => value.replace(/^sealed:/, ''),
-}));
+jest.mock('@librechat/data-schemas', () => {
+  /** The package reads its key while it loads, so a made-up one has to be there before. */
+  process.env.CREDS_KEY ??= 'a'.repeat(64);
+  process.env.CREDS_IV ??= 'b'.repeat(32);
+  return {
+    ...jest.requireActual('@librechat/data-schemas'),
+    encryptV2: async (value: string) => `sealed:${value}`,
+    decryptV2: async (value: string) => value.replace(/^sealed:/, ''),
+  };
+});
 
 const token = 'service-token-'.repeat(4);
 const signing = 'web-only-secret';
@@ -48,8 +61,14 @@ const deps = {
     getAgent: jest.fn<Promise<IAgent | null>, unknown[]>(),
     getChatProjectGrant: mocked<RunSecretDependencies['db']['getChatProjectGrant']>(),
     getUserKey: mocked<RunSecretDependencies['db']['getUserKey']>(),
+    listAgentSecrets: mocked<RunSecretDependencies['db']['listAgentSecrets']>(),
+    findCodingSecrets: mocked<RunSecretDependencies['db']['findCodingSecrets']>(),
   },
   readValue: mocked<RunSecretDependencies['readValue']>(),
+  findTextKey: mocked<RunSecretDependencies['findTextKey']>(),
+  readAgentSecret: mocked<RunSecretDependencies['readAgentSecret']>(),
+  readServerKey: mocked<RunSecretDependencies['readServerKey']>(),
+  resolveServers: mocked<RunSecretDependencies['resolveServers']>(),
   hasCapability: mocked<RunSecretDependencies['hasCapability']>(),
   getEffectivePermissions: mocked<RunSecretDependencies['getEffectivePermissions']>(),
   readActionToken: mocked<RunSecretDependencies['readActionToken']>(),
@@ -63,6 +82,7 @@ const automate = mocked<RunAutomationDependencies['automate']>();
 const ended = new Map<string, number>();
 let server: Server;
 let secrets: RunSecrets;
+let asker: ReturnType<typeof createRunAsker>;
 let metadata: IAction['metadata'];
 
 beforeAll(async () => {
@@ -84,7 +104,7 @@ beforeAll(async () => {
     '/api/agents/host',
     createRunQueueRouter({
       settings: () => settings,
-      service: { enqueue: jest.fn(), expediteCompletionWakeups: jest.fn() },
+      service: { enqueue: jest.fn(), expediteCompletionWakeups: jest.fn(), fillPlace: jest.fn() },
       signingSecret: () => signing,
       tickets: {
         read: async (id) => ended.get(id),
@@ -116,7 +136,8 @@ beforeAll(async () => {
   server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   target.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  secrets = createRunSecrets(createRunAsker(settings));
+  asker = createRunAsker(settings);
+  secrets = createRunSecrets(asker);
   metadata = {
     domain: 'api.example.test',
     auth: { type: AuthTypeEnum.OAuth, token_exchange_method: null },
@@ -192,6 +213,219 @@ describe('what a run asks the web process to open', () => {
     await expect(run((ask) => ask.value(question))).rejects.toMatchObject({
       code: 'token_unavailable',
     });
+  });
+});
+
+describe("the person's own key for stored texts", () => {
+  const own = Buffer.alloc(32, 0x5c);
+
+  it.each(['responses', 'schedules'] as const)(
+    "is the ticket's user's, for %s, and asked for once in a run",
+    async (purpose) => {
+      deps.findTextKey.mockResolvedValue(own);
+      const store = { getUserTextKey: jest.fn(), addUserTextKey: jest.fn() };
+      const read = createTextKeyReader(store);
+      const lent = createRunSecrets(asker);
+      const keys = await withRunTicket(
+        mintRunTicket(api, signing).ticket,
+        () => Promise.all([read('someone-else', purpose), lent.textKey(purpose)]),
+        { secrets: lent },
+      );
+      expect(keys).toEqual([own, own]);
+      expect(deps.findTextKey.mock.calls).toEqual([['user-1', purpose]]);
+      expect(store.getUserTextKey).not.toHaveBeenCalled();
+    },
+  );
+
+  it('opens what is stored for the user in a process without the key of the deployment', async () => {
+    const deployment = 'ab'.repeat(32);
+    const binding = () => ['kind', 'place'];
+    const shared = createPrivateTextCipher(deployment).seal('shared', binding());
+    const personal = createUserTextCipher(own).seal('personal', binding());
+    deps.findTextKey.mockResolvedValue(own);
+    const store = { getUserTextKey: jest.fn(), addUserTextKey: jest.fn() };
+    const kept = process.env.CREDS_KEY;
+    delete process.env.CREDS_KEY;
+    try {
+      const lent = {
+        secrets: createRunSecrets(asker),
+        grant: { keys: deriveRunKeys(deployment, 'tenant-1'), settings: new Map<string, string>() },
+      };
+      const open = (values: string[]) =>
+        withRunTicket(
+          mintRunTicket(chat, signing).ticket,
+          async () => {
+            const text = await createOwnerTextFactory('schedules', store)('user-1')?.unlock(values);
+            return values.map((value) => text?.open(value, binding));
+          },
+          lent,
+        );
+      await expect(open([shared])).resolves.toEqual(['shared']);
+      expect(deps.findTextKey).not.toHaveBeenCalled();
+      await expect(open([shared, personal])).resolves.toEqual(['shared', 'personal']);
+      expect(store.getUserTextKey).not.toHaveBeenCalled();
+    } finally {
+      process.env.CREDS_KEY = kept;
+    }
+  });
+
+  it("is read by the web process itself from the person's record, and never made there", async () => {
+    const store = createMemoryTextKeys();
+    const add = jest.spyOn(store, 'addUserTextKey');
+    const key = await createUserTextKeys({
+      store,
+      getKey: () => process.env.CREDS_KEY ?? '',
+    }).ensure('user-1');
+    const read = createTextKeyReader(store);
+    await expect(read('user-1', 'responses')).resolves.toEqual(derivePurposeKey(key, 'responses'));
+    await expect(read('user-2', 'responses')).resolves.toBeUndefined();
+    expect(add).toHaveBeenCalledTimes(1);
+  });
+
+  it('is nothing where the person has none, and is asked for again', async () => {
+    const lent = createRunSecrets(asker);
+    deps.findTextKey.mockResolvedValueOnce(undefined).mockResolvedValueOnce(own);
+    const ask = () => run(() => lent.textKey('responses'));
+    await expect(ask()).resolves.toBeUndefined();
+    await expect(ask()).resolves.toEqual(own);
+  });
+
+  it('fails where the web process cannot read it now, without the reason, and is asked for again', async () => {
+    const lent = createRunSecrets(asker);
+    deps.findTextKey.mockRejectedValueOnce(new Error('mongodb://name:password@db'));
+    const ask = () => run(() => lent.textKey('responses'));
+    const failure = await ask().catch((error: Error) => error);
+    expect(String(failure)).toContain('token_unavailable');
+    expect(String(failure)).not.toContain('password');
+    deps.findTextKey.mockResolvedValueOnce(own);
+    await expect(ask()).resolves.toEqual(own);
+  });
+
+  it('is not given for a purpose that does not exist, nor to a run that has ended', async () => {
+    const want = { kind: 'textKey', purpose: 'messages' };
+    await expect(run(() => asker(RUN_SECRET_PATH, { want }))).rejects.toMatchObject({
+      code: 'invalid_token_request',
+    });
+    const { ticket, ticketId } = mintRunTicket(api, signing);
+    ended.set(ticketId, Date.now() - 1001);
+    await expect(
+      withRunTicket(ticket, () => createRunSecrets(asker).textKey('responses')),
+    ).rejects.toMatchObject({ code: 'run_ended' });
+    expect(deps.findTextKey).not.toHaveBeenCalled();
+  });
+});
+
+describe('the key of an agent for a tool', () => {
+  const question = { agentId: 'agent-1', tool: 'flux' };
+
+  it('is opened for a user who may run the agent, or there is none', async () => {
+    deps.readAgentSecret.mockResolvedValueOnce({ FLUX_API_KEY: 'made-up' });
+    await expect(run((ask) => ask.agentValues(question))).resolves.toEqual({
+      FLUX_API_KEY: 'made-up',
+    });
+    expect(deps.readAgentSecret).toHaveBeenCalledWith(question);
+    expect(deps.readValue).not.toHaveBeenCalled();
+    deps.readAgentSecret.mockResolvedValueOnce(null);
+    await expect(run((ask) => ask.agentValues(question))).resolves.toBeNull();
+  });
+
+  it.each([
+    ['an API run', api],
+    ['a chat', chat],
+  ])('is refused to %s whose user may not run the agent, before it is read', async (_name, of) => {
+    deps.getEffectivePermissions.mockResolvedValue(0);
+    deps.hasCapability.mockResolvedValue(false);
+    await expect(run((ask) => ask.agentValues(question), of)).rejects.toMatchObject({
+      code: 'agent_not_allowed',
+    });
+    expect(deps.readAgentSecret).not.toHaveBeenCalled();
+  });
+
+  it('is asked for by the tool that runs elsewhere, which reads no store', async () => {
+    const findToolSecrets = jest.fn();
+    const read = createAgentSecretReader({ findToolSecrets });
+    deps.readAgentSecret.mockResolvedValueOnce({ FLUX_API_KEY: 'made-up' });
+    await expect(run(() => read(question))).resolves.toEqual({ FLUX_API_KEY: 'made-up' });
+    expect(findToolSecrets).not.toHaveBeenCalled();
+  });
+});
+
+describe('the key of an agent for an MCP server', () => {
+  const found = {
+    type: 'streamable-http',
+    url: 'https://files.example.test',
+    requiresOAuth: false,
+    customUserVars: { KEY: { title: 'Key', description: '' } },
+  } as const;
+  const question = { agentId: 'agent-1', server: 'files', target: digestServerTarget(found) };
+
+  it('is read for the server as the web process finds it, not as the run describes it', async () => {
+    deps.resolveServers.mockResolvedValue({ files: found });
+    deps.readServerKey.mockResolvedValueOnce({ KEY: 'made-up' });
+    await expect(run((ask) => ask.serverValues(question))).resolves.toEqual({
+      values: { KEY: 'made-up' },
+    });
+    expect(deps.readServerKey).toHaveBeenCalledWith({
+      agentId: 'agent-1',
+      serverName: 'files',
+      server: found,
+    });
+  });
+
+  it('is none where the server has changed since', async () => {
+    deps.resolveServers.mockResolvedValue({ files: found });
+    deps.readServerKey.mockRejectedValueOnce(new AgentCredentialError('server_changed'));
+    await expect(run((ask) => ask.serverValues(question))).resolves.toEqual({
+      code: 'server_changed',
+    });
+  });
+
+  it('is not given to a run that would send it where the server was before', async () => {
+    const moved = { ...found, url: 'https://moved.example.test' };
+    deps.resolveServers.mockResolvedValue({ files: moved });
+    const read = createServerKeyReader({ findToolSecrets: jest.fn() });
+    const ask = { agentId: 'agent-1', serverName: 'files' };
+    await expect(run(() => read({ ...ask, server: found }))).rejects.toMatchObject({
+      code: 'server_changed',
+    });
+    expect(deps.readServerKey).not.toHaveBeenCalled();
+    deps.readServerKey.mockResolvedValueOnce({ KEY: 'made-up-new' });
+    await expect(run(() => read({ ...ask, server: moved }))).resolves.toEqual({
+      KEY: 'made-up-new',
+    });
+  });
+
+  it('is refused for a server that the user cannot reach', async () => {
+    deps.resolveServers.mockResolvedValue({});
+    await expect(run((ask) => ask.serverValues(question))).rejects.toMatchObject({
+      code: 'server_not_allowed',
+    });
+    expect(deps.readServerKey).not.toHaveBeenCalled();
+  });
+
+  it('is refused to a user who may not run the agent', async () => {
+    deps.resolveServers.mockResolvedValue({ files: found });
+    deps.getEffectivePermissions.mockResolvedValue(0);
+    deps.hasCapability.mockResolvedValue(false);
+    await expect(run((ask) => ask.serverValues(question))).rejects.toMatchObject({
+      code: 'agent_not_allowed',
+    });
+    expect(deps.readServerKey).not.toHaveBeenCalled();
+  });
+});
+
+describe('a kind of question that the web process does not know', () => {
+  it('is refused, and nothing is opened for it', async () => {
+    const { port } = server.address() as AddressInfo;
+    const web = { url: `http://127.0.0.1:${port}`, token };
+    const ask = createRunAsker({ web, tokenTimeoutMs: 1000 });
+    const want = { kind: 'made-up-later-kind', agentId: 'agent-1', server: 'files' };
+    await expect(run(() => ask(RUN_SECRET_PATH, { want }))).rejects.toMatchObject({
+      code: 'invalid_token_request',
+    });
+    expect(deps.readValue).not.toHaveBeenCalled();
+    expect(deps.readServerKey).not.toHaveBeenCalled();
+    expect(deps.readAgentSecret).not.toHaveBeenCalled();
   });
 });
 
@@ -320,6 +554,65 @@ describe('the state of a worker', () => {
   it('is nothing where the web process cannot tell', async () => {
     deps.readWorker.mockResolvedValueOnce(null);
     await expect(run((ask) => ask.worker(question))).resolves.toBeNull();
+  });
+});
+
+describe('the secrets of an agent for a command', () => {
+  const { publicKey } = generateKeyPairSync('x25519');
+  const key = exportCommandSecretsKey(publicKey).toString('base64url');
+  const hosts = ['api.example.com'];
+  const worker = { environmentId: 'env', workerId: 'worker', baseUrl: 'https://bridge.test' };
+  const environments = [{ id: 'env', type: 'attached', owner: 'deployment', workerId: 'worker' }];
+  const question = {
+    worker,
+    agentId: 'agent-1',
+    requestId: 'request-0123456789',
+    request: { workspaceId: 'shop', command: 'curl' },
+  };
+
+  beforeEach(async () => {
+    const value = await encryptCredential('made-up-shop-token');
+    deps.getEffectivePermissions.mockResolvedValue(PermissionBits.VIEW);
+    deps.getConfig.mockResolvedValue({
+      endpoints: { agents: { statefulCodeSessions: { environments } } },
+    } as unknown as Awaited<ReturnType<RunSecretDependencies['getConfig']>>);
+    deps.readWorker.mockResolvedValue({ status: 'ready', commandSecrets: { publicKey: key } });
+    deps.db.findCodingSecrets.mockResolvedValue({
+      secrets: [{ name: 'SHOP', hosts, setBy: 'editor', value }],
+      own: [],
+    });
+    deps.db.listAgentSecrets.mockResolvedValue([
+      { agentId: 'agent-1', name: 'SHOP', hosts, uses: { coding: true }, setBy: 'editor' },
+    ]);
+  });
+
+  it('reach the run as names, and sealed for the worker that its user may use', async () => {
+    await expect(run((ask) => ask.commands.list('agent-1'))).resolves.toEqual([
+      { name: 'SHOP', hosts },
+    ]);
+    const answer = await run((ask) => ask.commands.seal(question));
+    expect(answer).toMatchObject({ sealed: { version: 1 }, own: [], unavailable: [] });
+    expect(JSON.stringify(answer)).not.toContain('made-up-shop-token');
+    expect(deps.db.findCodingSecrets).toHaveBeenCalledWith({
+      agentId: 'agent-1',
+      userId: 'user-1',
+    });
+  });
+
+  it('are refused for an agent that the user may not run', async () => {
+    deps.getEffectivePermissions.mockResolvedValue(0);
+    await expect(run((ask) => ask.commands.list('agent-1'))).rejects.toThrow();
+    await expect(run((ask) => ask.commands.seal(question))).rejects.toThrow();
+    expect(deps.db.findCodingSecrets).not.toHaveBeenCalled();
+  });
+
+  it("are not sealed for a worker that is not among the user's", async () => {
+    const other = { ...question, worker: { ...worker, environmentId: 'other' } };
+    await expect(run((ask) => ask.commands.seal(other))).resolves.toEqual({
+      sealed: null,
+      own: [],
+      unavailable: [],
+    });
   });
 });
 

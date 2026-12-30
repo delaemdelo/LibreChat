@@ -41,6 +41,7 @@ import type {
 import type { LocatorTraversalReporter } from '../../protection/diagnostics';
 import type { TextContentFragment } from '~/protection/types';
 import type { CheckAccessParams } from '~/middleware/access';
+import type { ToolInputResumeValue } from './input';
 import type { MemoryReader } from '../chat/state';
 import {
   assertModelBoundContent,
@@ -55,13 +56,16 @@ import {
 } from '~/protection/adapters/nested';
 import { getResumeAgentSnapshot, getResumeContentInspection } from './inspection';
 import { extractStoredMessageContent } from '~/protection/adapters/submissions';
+import { getChatErrorText, getChatFallbackText } from '../failures/host';
 import { isValidInstructionsPromptLink } from '../instructions/linked';
 import { LIBRECHAT_CHECKPOINT_NAMESPACE_KEY } from '../checkpointer';
 import { AttachmentObjectNotFoundError } from '~/files/encode/utils';
 import { ASK_USER_QUESTION_TOOL_NAME } from './askUserQuestionTool';
+import { getToolInputFragments, isToolInputResume } from './input';
 import { ContentFilterError } from '~/middleware/contentFilter';
 import { getMemoryAccess, getMemoryAgentId } from '../memory';
 import { applyCheckpointDelivery } from '../files/delivery';
+import { getMCPFailureText } from '../authority/readiness';
 import { hasActiveFilePolicy } from '~/protection/files';
 import { parseSkillMarkdown } from '../../skills/parse';
 import { inspectContent } from '~/protection/runtime';
@@ -147,7 +151,7 @@ interface ResumeEndpointOption
   };
 }
 
-type ResumeValue = ToolApprovalDecisionMap | AskUserQuestionResolution;
+type ResumeValue = ToolApprovalDecisionMap | AskUserQuestionResolution | ToolInputResumeValue;
 
 interface ResumeProtectionUser extends IUser {
   readonly id: IUser['id'];
@@ -395,6 +399,19 @@ async function getResumeCheckpointMessages(
   return Array.isArray(messages) ? messages : [];
 }
 
+/** Reads what the person answered to tools the way the web chat's own submission is read. */
+function assertToolInputsAllowed(
+  appConfig: ResumeProtectionConfig | undefined,
+  resumeValue: ResumeValue | null | undefined,
+): void {
+  if (!isToolInputResume(resumeValue)) return;
+  const finding = inspectContent(getToolInputFragments(resumeValue.answers), {
+    filters: appConfig?.filters,
+    legacyPii: appConfig?.messageFilter?.pii,
+  });
+  if (finding != null) throw new ContentFilterError(finding);
+}
+
 function assertResumeToolContentAllowed(
   filters: FiltersConfig | undefined,
   messages: readonly ResumeCheckpointMessage[],
@@ -461,7 +478,7 @@ function assertResumeToolContentAllowed(
     },
     false,
   );
-  if ('answer' in (resumeValue ?? {}) && typeof resumeValue?.answer === 'string') {
+  if (resumeValue != null && 'answer' in resumeValue && typeof resumeValue.answer === 'string') {
     fragments.push({
       id: 'resume.answer',
       path: '/answer',
@@ -930,6 +947,7 @@ async function assertResumeModelBoundContentAllowed(
     files,
     resolvedFiles: contentInspection.hydratedFiles,
   });
+  assertToolInputsAllowed(appConfig, resumeValue);
   assertResumeToolContentAllowed(appConfig?.filters, checkpointMessages, seedContent, resumeValue);
   return {
     resolvedFiles: contentInspection.hydratedFiles,
@@ -1177,10 +1195,12 @@ export function getUserFacingResumeError(
   if (getRunRefusal(error) != null) {
     return JSON.stringify({ type: ErrorTypes.SUBSCRIPTION_RUN_REFUSED });
   }
-  if (hasResumeContentProtection(appConfig)) {
-    return GENERIC_RESUME_ERROR;
+  const mcp = getMCPFailureText(error);
+  if (mcp != null) return mcp;
+  if (hasResumeContentProtection(appConfig) || typeof error?.message !== 'string') {
+    return getChatFallbackText(error, GENERIC_RESUME_ERROR);
   }
-  return typeof error?.message === 'string' ? redactKeys(error.message) : GENERIC_RESUME_ERROR;
+  return getChatErrorText(error, redactKeys(error.message));
 }
 
 export const mergeUserSubmittedPaths = (

@@ -5,6 +5,7 @@ export * from './attachments';
 export * from './artifacts';
 export * from './attachable';
 export * from './chain';
+export * from './chat/admission';
 export * from './chat/context';
 export * from './chat/late';
 export * from './chat/memories';
@@ -12,6 +13,7 @@ export * from './chat/origin';
 export * from './chat/rating';
 export * from './chat/state';
 export * from './chat/steer';
+export * from './charger';
 export * from './chat/usage';
 export * from './callerCapabilities';
 export * from './client';
@@ -25,6 +27,8 @@ export * from './stop';
 export * from './lost';
 export * from './queuedCompaction';
 export * from './contact';
+export * from './secrets';
+export * from './credentials';
 export * from './content';
 export * from './actionContent';
 export * from './context';
@@ -43,6 +47,7 @@ export * from './eventRetention';
 export * from './envelope';
 export * from './authority';
 export * from './keyRuns';
+export * from './presence';
 export * from './host';
 export * from './events/subject';
 export {
@@ -78,7 +83,11 @@ export type { CancelDeps, Cancelled } from './events/cancel';
 export type { Providers } from './events/providers';
 export { createPeople, createGitHubAccounts } from './events/person';
 export type { People, PeopleDeps } from './events/person';
-export { registerSubscribeTools, createSubscribeToolResolver } from './events/subscribe';
+export {
+  createFollowPreview,
+  registerSubscribeTools,
+  createSubscribeToolResolver,
+} from './events/subscribe';
 export { createAutomationCaller } from './automations/caller';
 export type { SubscribeToolDeps } from './events/subscribe';
 export * from './events/watch';
@@ -206,6 +215,7 @@ export * from './queuedTurns';
 export * from './queuedTurnHttp';
 export { createQueuedSessionMiddleware, createQueuedSessionReader } from './queuedSession';
 export * from './files/index';
+export * from './preparation';
 export { captureAuthoredSkills, restoreAuthoredSkills } from './authored';
 
 export { createSdkModelHost } from './remoteSdk/builder';

@@ -92,6 +92,7 @@ const DELIVERY_FIELDS = [
   'agentCompletion',
   'agentContinuationAdmission',
   'newConversationId',
+  'pluginContext',
   'sessionRunBudget',
   'sessionRecipient',
   'fixedDispatchVersion',
@@ -199,6 +200,12 @@ export function extendChatTurnOrigin(
 /** Who sent the request, or undefined where no ingress step has looked yet. */
 export function readTurnKind(req: Carrier): ChatTurnKind | undefined {
   return readChatTurnOrigin(req)?.kind;
+}
+
+/** Whether the turn is a message that its owner queued, and not one that an agent sent them. */
+export function isOwnQueuedTurn(req: Carrier): boolean {
+  const { kind, delivery } = readChatTurnOrigin(req) ?? {};
+  return kind === 'queued' && delivery?.sessionRecipient !== true;
 }
 
 /** Whether the server's own trigger host sent the request, proven by its signed token. */

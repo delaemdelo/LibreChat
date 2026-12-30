@@ -14,7 +14,9 @@ import {
 import type {
   TEndpointsConfig,
   TModelsConfig,
+  MessageFilterPiiConfig,
   EModelEndpoint,
+  PluginNote,
   PlaygroundAuthor,
   PlaygroundChange,
   PlaygroundResult,
@@ -23,6 +25,7 @@ import type {
 import type { AppConfig } from '@librechat/data-schemas';
 import type { NextFunction, Response } from 'express';
 import type { ForcedRetentionStore } from '../conversations/retention';
+import type { SubmissionAdmission } from '../agents/hooks/submission';
 import type { CheckAccessParams } from '../middleware/access';
 import type { LeaseDeps } from '../admin/lease';
 import {
@@ -33,8 +36,9 @@ import {
   assertChatMutationAllowed,
   assertStoredMessageMutationAllowed,
 } from '../protection/messageMutations';
-import { isContentFilterError } from '../middleware/contentFilter';
+import { isContentFilterError, messageFilterErrorBody } from '../middleware/contentFilter';
 import { applyForcedRetention } from '../conversations/retention';
+import { admitSubmission } from '../agents/hooks/submission';
 import { getSafeErrorMetadata } from '../utils/errors';
 import { findModelSpecByName } from '../modelSpecs';
 import { withConversationHistory } from './remove';
@@ -45,11 +49,12 @@ type Scope = { user: string; conversationId: string };
 type Request = {
   params: { conversationId: string };
   user: { id: string; role?: string; tenantId?: string };
-  config?: Pick<AppConfig, 'interfaceConfig' | 'filters' | 'modelSpecs'>;
+  config?: Pick<AppConfig, 'interfaceConfig' | 'filters' | 'messageFilter' | 'modelSpecs'>;
   body?: unknown;
 };
 
 type Dependencies = {
+  getLegacyPii?: (req: Request) => MessageFilterPiiConfig | undefined;
   retentionStore: ForcedRetentionStore;
   lease: LeaseDeps;
   resolveAuthor: (
@@ -59,7 +64,7 @@ type Dependencies = {
   getPlayground: (scope: Scope) => Promise<PlaygroundState | null>;
   changePlayground: (
     scope: Scope,
-    change: PlaygroundChange,
+    change: PlaygroundChange & { pluginContext?: PluginNote[] },
     tokenCount: number,
     fence: () => Promise<void>,
     retain?: (proposed: Date) => Promise<Date | undefined>,
@@ -104,15 +109,31 @@ export function playgroundHandler(
       }
       const parsed = playgroundChange.safeParse(req.body);
       if (!parsed.success) return res.sendStatus(400);
-      const change = parsed.data;
-      assertStoredMessageMutationAllowed(req.config.filters, {
-        text: change.text,
-        role: change.role,
-      });
-      assertChatMutationAllowed(req.config.filters, { text: change.text });
+      const { sendUnchecked, ...change } = parsed.data;
+      const legacyPii = deps.getLegacyPii?.(req);
+      const { text, role } = change;
+      assertStoredMessageMutationAllowed(req.config.filters, { text, role }, legacyPii);
+      assertChatMutationAllowed(req.config.filters, { text }, legacyPii);
       const selection = change.role === 'assistant' ? change.selection : undefined;
       const author = selection ? await deps.resolveAuthor(req, selection) : undefined;
       if (author === null) return res.sendStatus(403);
+      const admission: SubmissionAdmission =
+        change.role === 'user'
+          ? await admitSubmission(
+              {
+                sendUnchecked,
+                canAsk: true,
+                text: change.text,
+                quotes: undefined,
+                userId: scope.user,
+                sessionId: scope.conversationId,
+              },
+              req.config,
+            )
+          : { ok: true };
+      if (!admission.ok) return res.status(admission.status).json(admission.body);
+      const notes = admission.pluginContext?.length ? admission.pluginContext : undefined;
+      const noted = notes ? { ...change, pluginContext: notes } : change;
       const tokenCount = await countTokens(change.text);
       const result = await withConversationHistory(
         deps.lease,
@@ -130,14 +151,15 @@ export function playgroundHandler(
                   proposed,
                 })
             : undefined;
-          return deps.changePlayground(scope, change, tokenCount, fence, retain, author, config);
+          return deps.changePlayground(scope, noted, tokenCount, fence, retain, author, config);
         },
       );
       if (!result) return res.sendStatus(404);
       if ('code' in result) return res.status(409).json(result);
       return res.json(result);
     } catch (error) {
-      if (isContentFilterError(error)) return res.status(error.statusCode).json(error.body);
+      if (isContentFilterError(error))
+        return res.status(error.statusCode).json(messageFilterErrorBody(error));
       if (error instanceof ResourcePermissionsBusyError)
         return res.status(409).json({ code: 'conversation_busy' });
       if (error instanceof ResourcePermissionsUnavailableError) return res.sendStatus(503);

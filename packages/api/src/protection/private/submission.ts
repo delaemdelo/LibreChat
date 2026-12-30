@@ -1,4 +1,5 @@
 import {
+  DEFAULT_PII_REDACTION_MAX_CHARACTERS,
   ErrorTypes,
   isFailurePart,
   PRIVATE_TEXT_MARKER,
@@ -25,9 +26,10 @@ import {
 import { ContentFilterError, isContentFilterError } from '../../middleware/contentFilter';
 import { createWriterKeys, findPrivateTexts, messageText, replacesText } from './redact';
 import { createPrivateTextCipher, createUserTextCipher } from './crypto';
+import { inspectContent, inspectLargeContent } from '../runtime';
 import { FIXED_SCHEDULE_DISPATCH_PATH } from '../../crypto/jwt';
 import { authorizeAssistantPersistence } from '../assistant';
-import { inspectContent } from '../runtime';
+import { UNPROTECTED } from '../label';
 
 interface PrivateTextMessage {
   messageId?: string;
@@ -141,8 +143,7 @@ export function isPrivateTextChatSubmission(req: Request): boolean {
 function unavailable(): ContentFilterError {
   return new ContentFilterError({
     detectorId: 'pii-pattern',
-    ruleId: 'private-text',
-    label: 'private value that could not be protected',
+    ...UNPROTECTED,
     source: 'message',
     field: 'text',
     provenance: 'user',
@@ -168,6 +169,7 @@ export function rejectUnprotectedDeniedMessage(req: PrivateTextRequest, res: Res
     res.status(400).json({
       error: ErrorTypes.CONTENT_FILTER_BLOCK,
       message: 'Private details could not be protected. Nothing was sent to the model.',
+      rule: UNPROTECTED.ruleId,
     });
     return true;
   }
@@ -189,6 +191,7 @@ export function rejectUnprotectedDeniedMessage(req: PrivateTextRequest, res: Res
   res.status(400).json({
     error: ErrorTypes.CONTENT_FILTER_BLOCK,
     message: 'Private details could not be protected. Nothing was sent to the model.',
+    rule: UNPROTECTED.ruleId,
   });
   return true;
 }
@@ -241,7 +244,7 @@ export function createPrivateTextIngress(
   },
 ): RequestHandler {
   const readKey = createWriterKeys(options);
-  /** Waits only for a text with a match. Any other goes on in the same step. */
+  /** Short texts without a match go on in the same step. */
   return async (req, res, next) => {
     const policy = { filters: options.getFilters(req), legacyPii: options.getLegacyPii(req) };
     if (!replacesText(policy) || typeof req.body?.text !== 'string') {
@@ -288,6 +291,14 @@ export function createPrivateTextIngress(
       return;
     }
     try {
+      const limit =
+        policy.filters?.messages?.pii?.maxCharacters ?? DEFAULT_PII_REDACTION_MAX_CHARACTERS;
+      if (body.text.length > limit) {
+        // The limit applies to replacement. Inspect the whole message before passing it on.
+        if (await inspectLargeContent([messageText(body.text)], policy)) throw unavailable();
+        next();
+        return;
+      }
       const found = findPrivateTexts([body.text], policy);
       if (!found) {
         next();
@@ -321,6 +332,7 @@ export function createPrivateTextIngress(
       res.status(400).json({
         error: ErrorTypes.CONTENT_FILTER_BLOCK,
         message: 'Private details could not be protected. Nothing was sent to the model.',
+        rule: UNPROTECTED.ruleId,
       });
     }
   };

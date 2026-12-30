@@ -29,6 +29,7 @@ import { ChatFormProvider, ActivePanelProvider } from '~/Providers';
 import SidebarIcon from '~/components/UnifiedSidebar/icons/Icon';
 import { createResizeMeasure, resizeTarget } from './resize';
 import useSidebarState from '~/hooks/Nav/useSidebarState';
+import useSidebarSlide from '~/hooks/Nav/useSidebarSlide';
 import SidePanelNav from '~/components/SidePanel/Nav';
 import { UpdateLine } from '~/components/Update';
 import { useLocalize } from '~/hooks';
@@ -114,8 +115,8 @@ function UnifiedSidebar({
   const links = useUnifiedSidebarLinks();
   const isInsightsRoute = isPagePath(location.pathname, INSIGHTS_PATH);
   const isWorkspacePath = isWorkspaceRoute(location.pathname);
-  const workspaceActiveId =
-    presentation === 'workspace' ? workspacePanel(location.pathname) : undefined;
+  const currentPage = workspacePanel(location.pathname);
+  const workspaceActiveId = presentation === 'workspace' ? currentPage : undefined;
   const routeActiveId = isInsightsRoute ? 'insights' : workspaceActiveId;
   /** Like Insights, the marketplace is a full page with its own rail entry: the panel folds away
    *  while it is open, and a panel entry leads back to the chat. */
@@ -146,6 +147,7 @@ function UnifiedSidebar({
   const renderedResizeNowRef = useRef(Math.round(resizeNow));
   renderedResizeNowRef.current = Math.round(resizeNow);
   const instantToggle = !isSmallScreen && desktopToggleInstant;
+  useSidebarSlide(asideRef, renderedWidth);
   const prevPanelExpandedRef = useRef(panelExpanded);
 
   /** When desktop panel collapses while focus sits inside the panel or on the
@@ -255,9 +257,6 @@ function UnifiedSidebar({
         }
         draftWidth = next;
         aside.style.width = pxToRem(next + labelWidth);
-        if (open) {
-          aside.style.setProperty('--sidebar-drag-width', pxToRem(next - COLLAPSED_WIDTH));
-        }
         handle.setAttribute('aria-valuenow', String(Math.round(next + labelWidth)));
       };
 
@@ -309,7 +308,6 @@ function UnifiedSidebar({
         }
         document.body.style.userSelect = previousSelection;
         delete aside.dataset.sidebarResizing;
-        aside.style.removeProperty('--sidebar-drag-width');
         resizeCleanupRef.current = null;
         if (!commit) {
           aside.style.width = renderedWidthRef.current;
@@ -473,6 +471,7 @@ function UnifiedSidebar({
             onNewChat={handleCollapse}
             switchToHistory={switchToHistory}
             onLeaveInsights={handleLeaveInsights}
+            currentPage={currentPage}
             routeActiveId={routeActiveId}
           />
           {/* Above the panel rather than inside it: the marketplace is a
@@ -489,7 +488,7 @@ function UnifiedSidebar({
                 className="flex h-full flex-col gap-1 overflow-y-auto p-3"
               >
                 {links.map((link) => {
-                  const isActive = link.id === workspacePanel(location.pathname);
+                  const isActive = link.id === currentPage;
                   return (
                     <Button
                       key={link.id}
@@ -531,7 +530,7 @@ function UnifiedSidebar({
           data-sidebar-transition={
             prefersReducedMotion || !allowLayoutTransition || instantToggle ? 'none' : undefined
           }
-          className="relative flex h-full shrink-0"
+          className="relative flex h-full shrink-0 overflow-hidden motion-reduce:transition-none!"
           style={
             {
               width: renderedWidth,

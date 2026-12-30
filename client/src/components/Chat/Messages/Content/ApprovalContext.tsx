@@ -4,8 +4,12 @@ import { Constants } from 'librechat-data-provider';
 import { useQueryClient } from '@tanstack/react-query';
 import { useResumeSubmit as resumeWithHost } from '@librechat/chat/components';
 import { activeGenerationCreatedAtByConvoId, liveApprovalModeFamily } from '@librechat/chat/react';
-import type { ApprovalResumeHost } from '@librechat/chat/react';
-import { useSubmitAskAnswerMutation, useSubmitToolApprovalMutation } from '~/data-provider';
+import type { ApprovalResumeCallbacks, ApprovalResumeHost } from '@librechat/chat/react';
+import {
+  useSubmitAskAnswerMutation,
+  useSubmitToolInputsMutation,
+  useSubmitToolApprovalMutation,
+} from '~/data-provider';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import { readPendingApproval } from '~/utils/draftApproval';
 import { ChatContext } from '~/Providers/ChatContext';
@@ -17,6 +21,12 @@ export {
   useAskSubmitStatus,
 } from '@librechat/chat/components';
 export type { ResumeSubmitTransport, ToolApprovalDecisionDraft } from '@librechat/chat/components';
+
+/** A decision may wait for minutes. Its outcome counts although the chat was left meanwhile, which
+ *  the callbacks of `mutate` do not hear. */
+const settle = (sent: Promise<unknown>, { onSuccess, onError }: ApprovalResumeCallbacks): void => {
+  void sent.then(() => onSuccess(), onError);
+};
 
 /**
  * The app's resume adapter: conversation fields, ephemeral agent settings, and the
@@ -32,6 +42,7 @@ export function useChatApprovalHost(): ApprovalResumeHost {
   const { getEphemeralAgent } = useChatSettings();
   const approvalMutation = useSubmitToolApprovalMutation();
   const askMutation = useSubmitAskAnswerMutation();
+  const inputMutation = useSubmitToolInputsMutation();
   const conversationId = chatContext?.conversation?.conversationId ?? Constants.NEW_CONVO;
   const activeGenerationCreatedAt = useAtomValue(
     activeGenerationCreatedAtByConvoId(conversationId),
@@ -41,6 +52,7 @@ export function useChatApprovalHost(): ApprovalResumeHost {
     getEphemeralAgent,
     approvalMutation,
     askMutation,
+    inputMutation,
     activeGenerationCreatedAt,
   });
   latest.current = {
@@ -48,6 +60,7 @@ export function useChatApprovalHost(): ApprovalResumeHost {
     getEphemeralAgent,
     approvalMutation,
     askMutation,
+    inputMutation,
     activeGenerationCreatedAt,
   };
 
@@ -88,10 +101,13 @@ export function useChatApprovalHost(): ApprovalResumeHost {
         };
       },
       submitToolApproval: (body, callbacks) => {
-        latest.current.approvalMutation.mutate(body, callbacks);
+        settle(latest.current.approvalMutation.mutateAsync(body), callbacks);
       },
       submitAskAnswer: (body, callbacks) => {
-        latest.current.askMutation.mutate(body, callbacks);
+        settle(latest.current.askMutation.mutateAsync(body), callbacks);
+      },
+      submitToolInputs: (body, callbacks) => {
+        settle(latest.current.inputMutation.mutateAsync(body), callbacks);
       },
       readMessages: () => {
         const chat = latest.current.chatContext;

@@ -817,40 +817,63 @@ export function matchModelName(
 /** A malformed price is dropped on its own, so it never rejects the rest of the list. */
 const priceSchema: z.ZodCatch<z.ZodOptional<z.ZodString>> = z.string().optional().catch(undefined);
 
+const priceFields: {
+  prompt: typeof priceSchema;
+  completion: typeof priceSchema;
+  input_cache_read: typeof priceSchema;
+  input_cache_write: typeof priceSchema;
+  input_cache_write_1h: typeof priceSchema;
+} = {
+  prompt: priceSchema,
+  completion: priceSchema,
+  input_cache_read: priceSchema,
+  input_cache_write: priceSchema,
+  input_cache_write_1h: priceSchema,
+};
+
+/** A tier that also depends on the time of day is not one the size of a prompt decides. */
+const tierSchema: z.ZodObject<
+  typeof priceFields & {
+    min_prompt_tokens: z.ZodNumber;
+    utc_start: z.ZodOptional<z.ZodUndefined>;
+    utc_end: z.ZodOptional<z.ZodUndefined>;
+    utc_days: z.ZodOptional<z.ZodUndefined>;
+  }
+> = z.object({
+  ...priceFields,
+  min_prompt_tokens: z.number().int().nonnegative(),
+  utc_start: z.undefined().optional(),
+  utc_end: z.undefined().optional(),
+  utc_days: z.undefined().optional(),
+});
+
 export const modelSchema: z.ZodObject<{
   id: z.ZodString;
-  pricing: z.ZodObject<{
-    prompt: typeof priceSchema;
-    completion: typeof priceSchema;
-    input_cache_read: typeof priceSchema;
-    input_cache_write: typeof priceSchema;
-    input_cache_write_1h: typeof priceSchema;
-  }>;
+  pricing: z.ZodObject<
+    typeof priceFields & { overrides: z.ZodCatch<z.ZodOptional<z.ZodArray<z.ZodUnknown>>> }
+  >;
   context_length: z.ZodNumber;
 }> = z.object({
   id: z.string(),
   pricing: z.object({
-    prompt: priceSchema,
-    completion: priceSchema,
-    input_cache_read: priceSchema,
-    input_cache_write: priceSchema,
-    input_cache_write_1h: priceSchema,
+    ...priceFields,
+    overrides: z.array(z.unknown()).optional().catch(undefined),
   }),
   context_length: z.number(),
 });
 
-export const inputSchema: z.ZodObject<{
-  data: z.ZodArray<typeof modelSchema>;
-}> = z.object({
-  /** A list in which no model states both prices as text is not a price list. */
-  data: z
-    .array(modelSchema)
-    .refine(
-      (models) =>
-        models.length === 0 ||
-        models.some(({ pricing }) => pricing.prompt != null && pricing.completion != null),
-    ),
-});
+/** A list in which no model states both prices as text is not a price list. */
+const modelListSchema: z.ZodArray<typeof modelSchema> = z
+  .array(modelSchema)
+  .refine(
+    (models) =>
+      models.length === 0 ||
+      models.some(({ pricing }) => pricing.prompt != null && pricing.completion != null),
+  );
+
+export const inputSchema: z.ZodUnion<
+  [z.ZodObject<{ data: typeof modelListSchema }>, typeof modelListSchema]
+> = z.union([z.object({ data: modelListSchema }), modelListSchema]);
 
 /** A fetched price field, with the key admins use for it and the key billing reads. */
 const CACHE_PRICES = [
@@ -865,9 +888,34 @@ function toRate(price?: string): number | undefined {
   return Number.isFinite(rate) && rate >= 0 ? rate : undefined;
 }
 
+/** The tiers a model's listed prices change at, as the keys billing reads beside the listed ones. */
+function toTierRates(overrides: readonly unknown[] = []): TokenConfig {
+  const rates: TokenConfig = {};
+  for (const override of overrides) {
+    const tier = tierSchema.safeParse(override);
+    if (!tier.success) {
+      continue;
+    }
+    const { min_prompt_tokens: threshold } = tier.data;
+    for (const key of ['prompt', 'completion'] as const) {
+      const rate = toRate(tier.data[key]);
+      if (rate != null) {
+        rates[`${key}@${threshold}`] = rate;
+      }
+    }
+    for (const [field, , billingKey] of CACHE_PRICES) {
+      const rate = toRate(tier.data[field]);
+      if (rate != null && rate > 0) {
+        rates[`${billingKey}@${threshold}`] = rate;
+      }
+    }
+  }
+  return rates;
+}
+
 /**
  * Processes a list of model data from an API and organizes it into structured data based on URL and specifics of rates and context.
- * @param {{ data: Array<z.infer<typeof modelSchema>> }} input The input object containing base URL and data fetched from the API.
+ * @param {z.infer<typeof inputSchema>} input The model list fetched from the API, either wrapped in `{ data }` or as a plain array.
  * @returns {EndpointTokenConfig} The processed model data.
  */
 export function processModelData(input: z.infer<typeof inputSchema>): EndpointTokenConfig {
@@ -875,7 +923,9 @@ export function processModelData(input: z.infer<typeof inputSchema>): EndpointTo
   if (!validationResult.success) {
     throw new Error('Invalid input data');
   }
-  const { data } = validationResult.data;
+  const data = Array.isArray(validationResult.data)
+    ? validationResult.data
+    : validationResult.data.data;
 
   /** @type {EndpointTokenConfig} */
   const tokenConfig: EndpointTokenConfig = {};
@@ -888,7 +938,8 @@ export function processModelData(input: z.infer<typeof inputSchema>): EndpointTo
         completion: '0.00003',
       };
     }
-    const rates: TokenConfig = { context: model.context_length };
+    /** `listed` tells a fetched entry from one an admin wrote, for its routing variants. */
+    const rates: TokenConfig = { context: model.context_length, listed: 1 };
     /** A price left out here is billed like that of a model the list does not have. */
     for (const key of ['prompt', 'completion'] as const) {
       const rate = toRate(model.pricing[key]);
@@ -904,7 +955,7 @@ export function processModelData(input: z.infer<typeof inputSchema>): EndpointTo
         rates[billingKey] = rate;
       }
     }
-    tokenConfig[modelKey] = rates;
+    tokenConfig[modelKey] = Object.assign(rates, toTierRates(model.pricing.overrides));
   }
 
   return tokenConfig;

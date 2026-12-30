@@ -576,7 +576,7 @@ function SchedulePanelBody({
                               render={
                                 <Button
                                   type="button"
-                                  variant={selected ? 'secondary' : 'outline'}
+                                  variant="outline-toggle"
                                   size="sm"
                                   aria-pressed={selected}
                                   aria-label={label}
@@ -1060,20 +1060,22 @@ function SchedulePanelBody({
                             <span className="text-text-primary truncate font-medium">
                               {localize(runLabel(run))}
                             </span>
-                            {run.conversationId != null && CHAT_RUNS.has(run.status) && (
-                              <Button
-                                type="button"
-                                variant="link"
-                                size="xs"
-                                onClick={() =>
-                                  askBeforeLeaving(() =>
-                                    navigateMain(`/c/${encodeURIComponent(run.conversationId!)}`),
-                                  )
-                                }
-                              >
-                                {localize('com_ui_open')}
-                              </Button>
-                            )}
+                            {run.conversationId != null &&
+                              CHAT_RUNS.has(run.status) &&
+                              !run.waiting && (
+                                <Button
+                                  type="button"
+                                  variant="link"
+                                  size="xs"
+                                  onClick={() =>
+                                    askBeforeLeaving(() =>
+                                      navigateMain(`/c/${encodeURIComponent(run.conversationId!)}`),
+                                    )
+                                  }
+                                >
+                                  {localize('com_ui_open')}
+                                </Button>
+                              )}
                             {ts != null && (
                               <TooltipAnchor
                                 description={ts.absolute}

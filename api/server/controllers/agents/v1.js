@@ -50,6 +50,7 @@ const {
   authorizeAgentRestore,
   getSafeAgentHandlerErrorResponse,
   getSafeErrorText,
+  getSafeErrorMetadata,
   loadAttachedAgentActions,
   loadAgentActionSets,
   applySdkAgentBindingWrite,
@@ -60,6 +61,7 @@ const {
   removeStagedUpload,
   supportsImageArea,
   settleAll,
+  withCopiedAgentSecrets,
 } = require('@librechat/api');
 const {
   Tools,
@@ -530,6 +532,7 @@ const duplicateAgentHandler = async (req, res) => {
       updatedAt: _updatedAt,
       tool_resources: _tool_resources = {},
       versions: _versions,
+      secret_tools: _secretTools,
       __v: _v,
       ...cloneData
     } = agent;
@@ -695,7 +698,10 @@ const duplicateAgentHandler = async (req, res) => {
           userId,
           tenantId: req.user.tenantId,
         },
-        (avatar) => db.createAgent({ ...newAgentData, avatar }),
+        (avatar) =>
+          withCopiedAgentSecrets(db, req.config, id, newAgentData, (secret_tools) =>
+            db.createAgent({ ...newAgentData, avatar, secret_tools }),
+          ),
       );
     } catch (error) {
       await db.deleteActions({ agentId: newAgentId, user: userId }).catch((cleanupError) => {
@@ -747,7 +753,7 @@ const duplicateAgentHandler = async (req, res) => {
       actions: newActionsList,
     });
   } catch (error) {
-    logger.error(`[/Agents/:id/duplicate] Error duplicating Agent: ${getSafeErrorText(error)}`);
+    logger.error('[/Agents/:id/duplicate] Error duplicating Agent', getSafeErrorMetadata(error));
     const { status, body } = getSafeAgentHandlerErrorResponse(error, 'Failed to duplicate agent');
     return res.status(status).json(body);
   }
@@ -872,7 +878,8 @@ const getListAgentsHandler = async (req, res) => {
             resourceType: ResourceType.SKILL,
             requiredPermissions: PermissionBits.VIEW,
           }),
-      /** Runtimes are set in the base config only, and reading it takes no database query. */
+      /** Runtimes and `avatarRefresh` are set in the base config only, and reading it takes no
+       *  database query. */
       getAppConfig({ baseOnly: true }),
     ]);
 
@@ -891,7 +898,7 @@ const getListAgentsHandler = async (req, res) => {
     });
     const agents = listRuntimeKinds(data?.data ?? [], baseConfig?.endpoints?.agents);
 
-    const avatarRefresh = req.config?.endpoints?.[EModelEndpoint.agents]?.avatarRefresh;
+    const avatarRefresh = baseConfig?.endpoints?.[EModelEndpoint.agents]?.avatarRefresh;
     const cachedRefresh = await resolveAvatarRefresh({
       agents,
       userId,

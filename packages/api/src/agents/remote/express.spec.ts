@@ -1,10 +1,11 @@
-import { ResourceType } from 'librechat-data-provider';
+import { DEFAULT_STREAM_KEEPALIVE_INTERVAL_MS, ResourceType } from 'librechat-data-provider';
 import type { IRole } from '@librechat/data-schemas';
 import type { RemoteAgentHelpers, RemoteAgentPorts, RemoteAgentWiring } from './express';
 import type { RemoteAgentServices } from './ports';
 import { PreflightError, endMCPLoad, noteMCPLoadFailure } from '~/agents/authority/readiness';
 import { resolveToolRoleGrants } from '~/tools/rolePermissions';
 import { ContentFilterError } from '~/middleware/contentFilter';
+import { SSE_KEEPALIVE_FRAME } from '~/stream/keepalive';
 import { getMCPRequestContext } from '~/mcp/request';
 import { createRemoteAgentPorts } from './express';
 import { getRequestMemories } from '../memory';
@@ -238,6 +239,48 @@ describe('createRemoteAgentPorts', () => {
     });
   });
 
+  describe.each(['chat', 'responses'] as const)('a %s stream', (route) => {
+    const open = (config: object, ended = false) => {
+      const http = createHttp();
+      Object.assign(http.req, { config });
+      const { ports } = createPorts();
+      const { output } =
+        route === 'chat'
+          ? ports.chat(envelope, http)
+          : ports.responses({ ...envelope, protocol: 'responses' } as never, http);
+      output.beginStream();
+      if (ended) Object.assign(http.res, { writableEnded: true });
+      return http.res.write;
+    };
+
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('sends a comment while the run has nothing to send', () => {
+      const write = open({});
+      expect(write).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(DEFAULT_STREAM_KEEPALIVE_INTERVAL_MS * 2);
+      expect(jest.mocked(write).mock.calls).toEqual([[SSE_KEEPALIVE_FRAME], [SSE_KEEPALIVE_FRAME]]);
+    });
+
+    it('takes the interval from the configuration', () => {
+      const agents = (streamKeepaliveIntervalMs: number) => ({
+        endpoints: { agents: { streamKeepaliveIntervalMs } },
+      });
+      const often = open(agents(1_000));
+      const never = open(agents(0));
+      jest.advanceTimersByTime(3_000);
+      expect(often).toHaveBeenCalledTimes(3);
+      expect(never).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing after the answer has ended', () => {
+      const write = open({}, true);
+      jest.advanceTimersByTime(DEFAULT_STREAM_KEEPALIVE_INTERVAL_MS * 2);
+      expect(write).not.toHaveBeenCalled();
+    });
+  });
+
   it('gives the helpers of this package the same request', async () => {
     const given: unknown[] = [];
     const note = jest.fn((params: { req?: unknown }) => {
@@ -281,7 +324,10 @@ describe('createRemoteAgentPorts', () => {
     await expect(resolveToolRoleGrants({ req: http.req, getRoleByName })).resolves.toBe(grants);
     expect(getRoleByName).toHaveBeenCalledTimes(reads);
 
-    const readMemories = services.openMemories({ primary: { id: 'agent-1' }, withheld: false });
+    const { read: readMemories } = services.openMemories({
+      primary: { id: 'agent-1' },
+      withheld: false,
+    });
     const agent = { id: 'agent-1', memoryToolsRegistered: true };
     const { context } = await readMemories(agent);
     expect(context).toContain('likes blue');

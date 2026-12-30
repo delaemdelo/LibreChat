@@ -6,19 +6,26 @@ import {
   responseReviewDecisionSchema,
 } from 'librechat-data-provider';
 import type {
+  ToolApprovalInterruptPayload,
+  HumanInterruptPayload,
+  EventHandler,
+  IState,
+  Run,
+} from '@librechat/agents';
+import type {
   Agents,
   TMessage,
   TAgentsEndpoint,
   ChannelRunFailureCode,
 } from 'librechat-data-provider';
 import type { ResponseTerminalReceipt, StoredResponseRecord } from '@librechat/data-schemas';
-import type { EventHandler, Run, IState } from '@librechat/agents';
 import type { Request, Response as HttpResponse } from 'express';
 import type { ExecuteAgentRunParams, AgentExecutionConnection } from '../remote/host';
 import type { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
 import type { MarkToolApprovalAllowAlwaysOptions } from '../hitl/allow';
 import type { AgentExecutionEnrollment } from '../remote/lifecycle';
 import type { ResponseTerminalCompletion } from './foreground';
+import type { TurnContextPin } from '../turnContext/pin';
 import type { ResponsesRunEnvelope } from '../envelope';
 import type { cancelPausedA2ATasks } from '../a2a/run';
 import type { AnswerPreview } from '../remote/preview';
@@ -64,11 +71,18 @@ import {
   getRunMCPToolAliases,
   extractInvokedSkillsFromPayload,
 } from '../run';
+import {
+  responseInputs,
+  responseSubagents,
+  responseContextMeta,
+  responseUsageRecord,
+} from './types';
 import { markNativeCodeToolApprovalRequests, resolveStoredCodeApprovalMode } from '../hitl/byom';
-import { responseContextMeta, responseSubagents, responseUsageRecord } from './types';
 import { cleanupMCPRequestContextForReq, getMCPRequestContext } from '~/mcp/request';
+import { createsAutomation, resolveRunApproval } from '../automations/approval';
 import { captureAuthoredSkills, restoreAuthoredSkills } from '../authored';
 import { AgentRunBalanceError, getAgentErrorMetadata } from '../errors';
+import { isToolInputResume, readAnsweredInputs } from '../hitl/input';
 import { checkpointOwnerNamespacePrefix } from '~/stream/checkpoints';
 import { buildAggregatedOutput, generateResponseId } from './service';
 import { PreflightError, refusedMCP } from '../authority/readiness';
@@ -81,26 +95,30 @@ import { getChatProjectContextKey } from '~/projects/context';
 import { buildPendingBackgroundResponse } from './background';
 import { resolveSkillLearningRun } from '~/skills/learning';
 import { resolveResponseContinuation } from './persistence';
+import { SubmissionRefusedError } from '../hooks/refusal';
 import { captureRunPendingAction } from '../hitl/capture';
 import { cleanupResponseCheckpoint } from './checkpoint';
 import { createAnswerPreview } from '../remote/preview';
 import { createResponseRetirement } from './retirement';
 import { isNothingToSendError } from '../remote/empty';
+import { isRunOfOwner, isRunOfPerson } from './person';
 import { collectReachableAgents } from '../traversal';
 import { copySubagentBuffers } from '../aggregation';
 import { readChatTurnState } from '../chat/state';
 import { pauseResponseForReview } from './pause';
+import { hasAskingTools } from '../hitl/asking';
 import { SdkAgentRuntimeError } from '../sdk';
 import { withTimeout } from '~/utils/promise';
 import { mergeResponseFiles } from './files';
 import { A2ARunError } from '../a2a/errors';
 import { responseTenantId } from './scope';
-import { isRunOfPerson } from './person';
 
 /** The default of `remoteApi.background.stoppedOutputTimeoutMs`, for a config without the block. */
 const STOPPED_OUTPUT_TIMEOUT_MS = 2000;
 
 type RunChoices = Pick<Parameters<typeof createRun>[0], 'approvalCard' | 'codeApprovalMode'>;
+/** Kept with a pause, so that the run that goes on asks as the one that paused. */
+const ASKS_EACH_TIME = 'asksEachTime';
 type TerminalResponse = Response & { status: ResponseTerminalReceipt['status'] };
 type ReviewAgent = NonNullable<Parameters<typeof captureRunPendingAction>[0]['agents'][number]> &
   NonNullable<Parameters<typeof markNativeCodeToolApprovalRequests>[1][number]> &
@@ -162,7 +180,10 @@ export interface ResponseExecutionRuntime {
       | 'discoveredToolNames'
       | 'reviewedToolApprovals'
       | 'sessionStartSource'
+      | 'sdkResumeState'
+      | 'checkpointNamespace'
       | 'toolApprovalStorage'
+      | 'previewFollow'
       | 'toolApprovalAllows'
       | 'skillLearning'
       | 'approvalCard'
@@ -182,6 +203,8 @@ export interface ResponseExecutionRuntime {
       agents: Parameters<typeof createRun>[0]['agents'];
       buildPartial: () => Response;
       visibleOutputTokens: number;
+      /** What the prompts of the run start from, if it pauses. */
+      turnContextPin?: TurnContextPin;
       persistence: {
         saveConversation: () => Promise<void>;
         saveInput: () => Promise<void>;
@@ -198,6 +221,8 @@ export interface ResponseExecutionRuntime {
   /** Call with the run's own tool handler, not a wrapped one: the skills that the agent writes stay
    *  known to it after a pause. */
   keepAuthoredSkills: (handler: EventHandler) => void;
+  /** A resumed checkpoint needs the same history prefix as the run that paused. */
+  checkpointInstructions?: (present: boolean) => boolean | 'legacy';
   /** A rebuilt graph restores messages from its checkpoint, not from a fresh input turn. */
   graphMessages: <T>(messages: T[]) => T[];
   /** Publishes the answer so far on the run's job, for a channel that shows it while it is
@@ -249,12 +274,21 @@ export function backgroundFailure(error: unknown, message: string): ResponseErro
       message,
     };
   }
+  if (error instanceof SubmissionRefusedError)
+    return { type: 'invalid_request', code: error.body.code, message };
   if (isNothingToSendError(error))
     return { type: 'invalid_request', code: ErrorTypes.EMPTY_MESSAGES, message };
   return { type: 'server_error', code: 'execution_failed', message };
 }
 
 const UNEXPLAINED_FAILURE = 'The Agent could not complete this request.';
+
+/** What a person who answered a plain question of the agent has approved. */
+const NO_CALLS: ToolApprovalInterruptPayload = {
+  type: 'tool_approval',
+  action_requests: [],
+  review_configs: [],
+};
 
 /** What a failed run is stored with. It has to end whatever the error is like to read. */
 function storedFailure(error: unknown, describe: (error: unknown) => string): ResponseError {
@@ -274,11 +308,11 @@ export async function retireWorkerResponse(
 ): Promise<void> {
   const admission = getBackgroundResponseWorkerAdmission(req);
   if (!admission) return;
-  const { record, storage, getFileCipher } = admission;
+  const { record, storage, getOwnerText } = admission;
   const retire = createResponseRetirement({
     jobs,
     storage,
-    getFileCipher,
+    getOwnerText,
     cleanupCheckpoint: cleanupResponseCheckpoint,
     cancelPausedA2A: cancelPausedA2A
       ? (tasks) => cancelPausedA2A(tasks, (req as ServerRequest).config)
@@ -318,6 +352,7 @@ export function createResponseExecutionRuntime(
       Partial<Pick<GenerationJobManagerClass, 'updateMetadata'>>;
     pluginHookSource?: MarkToolApprovalAllowAlwaysOptions['pluginHookSource'];
     toolApprovalStorage?: Parameters<typeof createRun>[0]['toolApprovalStorage'];
+    previewFollow?: Parameters<typeof createRun>[0]['previewFollow'];
     addConvoToolApprovalAllows?: Parameters<
       typeof recordToolApprovalAllows
     >[0]['addConvoToolApprovalAllows'];
@@ -343,12 +378,25 @@ export function createResponseExecutionRuntime(
   let rememberedTools: string[] = [];
   /** What the person decided about approvals, as the run started with it. */
   let choices: RunChoices = {};
+  /** The run acts for a key's owner: an earlier "Always allow" creates no automation in it. */
+  let asksEachTime = false;
+  let responseHadInstructions: boolean | 'legacy' | undefined;
   let responseParentMessageId: string | undefined;
   let prefix: Response | undefined;
   let toolHandler: EventHandler | undefined;
   const seeded = new WeakSet<ResponseAggregator>();
   let live: ResponseAggregator | undefined;
   let finishedCalls: ReadonlySet<string> | undefined;
+  /** Adds what the owner answered in the pause this run goes on from. */
+  function addAnswers(response: Response, { review, resume }: StoredResponseRecord): void {
+    const resolution: unknown = JSON.parse(resume?.resolutionJSON ?? 'null');
+    if (!isToolInputResume(resolution)) return;
+    const action: Agents.PendingAction = JSON.parse(review?.pendingActionJSON ?? 'null');
+    const inputs = new Map(response[responseInputs]);
+    for (const { toolCallId, input } of readAnsweredInputs(action, resolution.answers))
+      inputs.set(toolCallId, [...(inputs.get(toolCallId) ?? []), input]);
+    response[responseInputs] = inputs;
+  }
   function previous(): Response | undefined {
     if (!admission?.resume) return;
     if (prefix) return prefix;
@@ -369,6 +417,7 @@ export function createResponseExecutionRuntime(
       throw new Error('Response resume output identity changed');
     const projection = admission.record.review?.projectionJSON;
     if (projection !== undefined) readResponseProjectionState(restored, JSON.parse(projection));
+    addAnswers(restored, admission.record);
     prefix = restored;
     return prefix;
   }
@@ -404,7 +453,7 @@ export function createResponseExecutionRuntime(
   const completion = admission
     ? createResponseCompletion({
         storage: admission.storage,
-        getFileCipher: admission.getFileCipher,
+        getOwnerText: admission.getOwnerText,
         cleanupCheckpoint: cleanupResponseCheckpoint,
         confirmExecution: createResponseExecutionConfirmation(continuation.jobs!),
         releaseExecution: createResponseExecutionRelease(continuation.jobs!),
@@ -472,6 +521,7 @@ export function createResponseExecutionRuntime(
               status,
               responseJSON: JSON.stringify({ ...buildPendingBackgroundResponse(record), status }),
               generationCreatedAt: execution.createdAt,
+              ...(admission.processId && { processId: admission.processId }),
             });
           const cancelled = current.cancellationRequestedAt != null;
           if (cancelled) execution.abort();
@@ -799,6 +849,9 @@ export function createResponseExecutionRuntime(
       if (typeof parent !== 'string' || parent.length === 0)
         throw new Error('Response resumed input identity unavailable');
       responseParentMessageId = parent;
+      const present = action.resumeContext?.responseHadInstructions;
+      // Before this flag the graph used a pointer even with instructions.
+      responseHadInstructions = typeof present === 'boolean' ? present : 'legacy';
       // The pause stored the reply, with the files the run had made by then.
       return { messages: [], parentMessageId: parent, lastStoredId: admission.record.responseId };
     },
@@ -823,6 +876,7 @@ export function createResponseExecutionRuntime(
         hitlCapable
           ? {
               toolApprovalStorage: continuation.toolApprovalStorage,
+              previewFollow: continuation.previewFollow,
               toolApprovalAllows: resolveRunToolApprovalAllows(
                 request.config?.endpoints?.agents?.toolApproval,
                 {
@@ -836,7 +890,7 @@ export function createResponseExecutionRuntime(
                       ),
                       ...rememberedTools,
                     ]),
-                  ],
+                  ].filter((name) => !asksEachTime || !createsAutomation(name)),
                 },
                 admission!.record.conversationId,
               ),
@@ -861,6 +915,11 @@ export function createResponseExecutionRuntime(
           agents: agents ?? [],
           approvalsEnabled: request.config?.endpoints?.agents?.toolApproval?.enabled !== false,
         });
+      /** A run that goes on with an answer was built to wait, and must be built the same again. */
+      const toolsAsk =
+        hitlCapable &&
+        (isToolInputResume(JSON.parse(admission?.record.resume?.resolutionJSON ?? 'null')) ||
+          hasAskingTools(agents ?? [], request.config));
       const stored = request.resolvedConversation?.codeApprovalMode;
       if (!admission?.resume) {
         const { getAgentApiKeyById } = continuation;
@@ -868,14 +927,31 @@ export function createResponseExecutionRuntime(
           hitlCapable &&
           getAgentApiKeyById != null &&
           (await isRunOfPerson(req, { getAgentApiKeyById }));
+        /** The key is read only for an agent with a tool that needs the card. */
+        asksEachTime =
+          !ofPerson &&
+          hitlCapable &&
+          getAgentApiKeyById != null &&
+          resolveRunApproval({
+            config: request.config?.endpoints?.agents,
+            agents: agents ?? [],
+            approvalCard: true,
+          }).asks.length > 0 &&
+          (await isRunOfOwner(req, { getAgentApiKeyById }, request.config));
         const codeApprovalMode = resolveMode(stored, !ofPerson);
         choices = {
-          ...(ofPerson && { approvalCard: true }),
+          ...((ofPerson || asksEachTime) && { approvalCard: true }),
           ...(codeApprovalMode && { codeApprovalMode }),
         };
-        return { hitlCapable, skillLearning: learning(), ...choices, ...policy() };
+        return {
+          hitlCapable,
+          ...(toolsAsk && { toolsAsk }),
+          skillLearning: learning(),
+          ...choices,
+          ...policy(),
+        };
       }
-      const action: Agents.PendingAction = JSON.parse(
+      const action: Agents.PendingAction & { payload: HumanInterruptPayload } = JSON.parse(
         admission.record.review?.pendingActionJSON ?? 'null',
       );
       if (!action || !agents) throw new Error('Response resume graph is unavailable');
@@ -923,6 +999,7 @@ export function createResponseExecutionRuntime(
       const codeApprovalMode = resolveMode(
         stored === 'ask' ? stored : action.resumeContext?.startedCodeApprovalMode,
       );
+      asksEachTime = action.resumeContext?.[ASKS_EACH_TIME] === true;
       choices = {
         ...(action.resumeContext?.approvalCard === true && { approvalCard: true }),
         ...(codeApprovalMode && { codeApprovalMode }),
@@ -977,11 +1054,19 @@ export function createResponseExecutionRuntime(
       }
       return {
         hitlCapable,
+        ...(toolsAsk && { toolsAsk }),
         /** A call the user just approved is written as reviewed, as on the chat resume path. */
         skillLearning: learning({ decisions: decision.decisions ?? [] }),
         ...choices,
         ...policy(),
         sessionStartSource: 'resume',
+        /** The output so far is kept with the response; a remote worker is held to the pause. */
+        sdkResumeState: {
+          content: [],
+          steps: [],
+          pause: action.payload.type === 'ask_user_question' ? NO_CALLS : action.payload,
+        },
+        checkpointNamespace: admission.resume.checkpointNamespace,
         ...(Array.isArray(discovered) ? { discoveredToolNames: discovered } : {}),
         reviewedToolApprovals: {
           bindings: action.toolApprovalBindings,
@@ -1010,6 +1095,7 @@ export function createResponseExecutionRuntime(
           partial,
           visibleOutputTokens: visibleOutputTokens(input.visibleOutputTokens),
           checkpointer: config?.checkpointer,
+          turnContextPin: input.turnContextPin,
         },
         {
           storage: admission.storage,
@@ -1041,6 +1127,7 @@ export function createResponseExecutionRuntime(
                         appConfig: request.config,
                       },
                       pluginHookSource: continuation.pluginHookSource,
+                      asksEveryUse: (names) => asksEachTime && names.some(createsAutomation),
                     },
                   )
                 : interrupt.payload;
@@ -1064,11 +1151,13 @@ export function createResponseExecutionRuntime(
                 resumeContext: {
                   ...pickResumeContext(request.body, request.reasoningOverrideBase),
                   approvalCard: choices.approvalCard,
+                  [ASKS_EACH_TIME]: asksEachTime,
                   /** Not `codeApprovalMode`: that one is copied from the body, which is the caller's. */
                   startedCodeApprovalMode: choices.codeApprovalMode,
                   discoveredToolNames: getRunDiscoveredTools(input.run),
                   authoredSkills: captureAuthoredSkills(toolHandler),
                   responseParentMessageId,
+                  responseHadInstructions,
                 },
                 heldCredits: readChatTurnState(request).heldCredits,
               },
@@ -1098,6 +1187,7 @@ export function createResponseExecutionRuntime(
       const authored = action?.resumeContext?.authoredSkills;
       if (Array.isArray(authored)) restoreAuthoredSkills(handler, authored);
     },
+    checkpointInstructions: (present) => (responseHadInstructions ??= present),
     graphMessages: (messages) => (admission?.resume ? [] : messages),
     async processRun(run, input, config, options) {
       if (!admission?.resume) {

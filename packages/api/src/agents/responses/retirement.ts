@@ -1,13 +1,14 @@
-import type { ResponseOwner, ResponseStorage, StoredResponseRecord } from '@librechat/data-schemas';
+import type { ResponseOwner, StoredResponseRecord } from '@librechat/data-schemas';
+import type { ResponseCancellationDependencies, ResponseCompletionRecord } from './completion';
 import type { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
-import type { ResponseFileCipherFactory } from '../remote/fileCipher';
+import type { OwnerTextFactory } from '~/protection/private/owner';
 import type { ResponseCheckpointIdentity } from './checkpoint';
-import type { ResponseCompletionRecord } from './completion';
 import type { A2APausedTask } from '../a2a/model';
 import type { ResponseError } from './types';
 import {
   createResponseCompletion,
   createResponseExecutionRelease,
+  requestResponseCancellation,
   createResponseExecutionConfirmation,
 } from './completion';
 import { buildPendingBackgroundResponse } from './background';
@@ -16,9 +17,18 @@ import { parseA2APausedTasks } from '../a2a/run';
 import { responseTenantId } from './scope';
 import { pausedOutput } from './segments';
 
-export interface ResponseRetirementDependencies {
-  getFileCipher?: ResponseFileCipherFactory;
-  storage: ResponseStorage;
+/** What the end of a lost run says to its caller. */
+export const RUN_LOST: ResponseError = {
+  type: 'server_error',
+  code: 'execution_failed',
+  message: 'The server stopped before the Agent finished this request.',
+};
+
+/** Why a run is ended for its caller, where its owner did not stop it. */
+type Ending = { error: ResponseError; lost?: boolean };
+
+export interface ResponseRetirementDependencies extends ResponseCancellationDependencies {
+  getOwnerText?: OwnerTextFactory;
   jobs: Pick<
     GenerationJobManagerClass,
     'getJob' | 'abortJob' | 'finishProviderTerminalPersistence'
@@ -33,6 +43,10 @@ export interface ResponseRetirementDependencies {
   releaseDecision?: (record: StoredResponseRecord) => Promise<void>;
   /** Tells paused remote A2A agents to cancel their task when a review stops or expires. */
   cancelPausedA2A?: (tasks: readonly A2APausedTask[], record: StoredResponseRecord) => void;
+  /** Proof that the process of a run without a job here is gone. Left out, no run is lost. */
+  isProcessGone?: (processId: string) => Promise<boolean>;
+  /** Has the key run record of an accepted answer end with its lost response. */
+  claimKeyRun?: (user: string, runId: string, processId: string) => Promise<void>;
   now?: () => number;
 }
 
@@ -73,7 +87,7 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
   const recover =
     deps.recoverTerminal ??
     createResponseCompletion({
-      getFileCipher: deps.getFileCipher,
+      getOwnerText: deps.getOwnerText,
       storage: deps.storage,
       confirmExecution: createResponseExecutionConfirmation(deps.jobs),
       cleanupCheckpoint:
@@ -215,17 +229,20 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
         cancelPaused(source);
       }
     };
-    const outcome = ({ cancellationRequestedAt }: StoredResponseRecord) =>
-      refusal && cancellationRequestedAt == null
-        ? { status: 'failed' as const, error: refusal.error }
+    const outcome = (
+      { cancellationRequestedAt }: StoredResponseRecord,
+      why: Ending | undefined = refusal,
+    ) =>
+      why && cancellationRequestedAt == null
+        ? { status: 'failed' as const, error: why.error }
         : { status: 'cancelled' as const };
     /** What the end of a run says that was stopped or refused, and the turn it leaves in the chat.
      * What a run had written when it paused is kept if it was stopped, waited too long, or its
      * process died. */
-    function ended(current: StoredResponseRecord) {
-      const ending = outcome(current);
+    function ended(current: StoredResponseRecord, why: Ending | undefined = refusal) {
+      const ending = outcome(current, why);
       const kept =
-        ending.status === 'cancelled' || ending.error === REVIEW_EXPIRED || refusal?.lost === true;
+        ending.status === 'cancelled' || ending.error === REVIEW_EXPIRED || why?.lost === true;
       const response = {
         ...buildPendingBackgroundResponse(current),
         model: current.agentId,
@@ -261,10 +278,54 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
       }
       return 'pending';
     }
+    /** A run whose process is gone ends here: nobody else does. A pause waits for its owner. */
+    async function isLost(current: StoredResponseRecord): Promise<boolean> {
+      return (
+        current.processId != null &&
+        !(current.review && !current.resume) &&
+        deps.isProcessGone != null &&
+        (await deps.isProcessGone(current.processId))
+      );
+    }
+    async function endLost(current: StoredResponseRecord): Promise<'stopped' | 'pending'> {
+      // Its answer was accepted, and its record says it still waits.
+      if (current.resume && current.processId != null)
+        await deps.claimKeyRun?.(current.userId, current.responseId, current.processId);
+      // The run had its whole answer; only the confirmation that it finished was never given.
+      if (current.preparedTerminal) return terminal(await recover(current)) ? 'stopped' : 'pending';
+      if (current.generationCreatedAt == null) return 'pending';
+      // Also where the queue refused the delivery that would have gone on with it.
+      const ending = ended(current, { error: RUN_LOST, lost: true });
+      const guard = { unstopped: ending.status === 'failed' };
+      // A resumed run keeps what it wrote before its pause.
+      const saved = current.review
+        ? await deps.storage.stageTerminal(
+            owner,
+            responseId,
+            { execution: current, ...guard },
+            {
+              generationCreatedAt: current.generationCreatedAt,
+              providerExecutionId:
+                current.resume?.providerExecutionId ?? current.review.providerExecutionId,
+              ...ending,
+            },
+          )
+        : await deps.storage.publish(
+            owner,
+            responseId,
+            current.revision,
+            { status: ending.status, responseJSON: ending.responseJSON },
+            guard,
+          );
+      // Refused: it changed, or its owner stopped it just now. The next try decides anew.
+      if (!saved.ok || !terminal(await recover(saved.record))) return 'pending';
+      cancelPaused(current);
+      return 'stopped';
+    }
     // Only a Stop records its intent. A refusal tried again must not read its own as the owner's.
     let record = refusal
       ? await deps.storage.read(owner, responseId)
-      : await deps.storage.requestCancellation(owner, responseId, (deps.now ?? Date.now)());
+      : await requestResponseCancellation(deps, owner, responseId, (deps.now ?? Date.now)());
     // A refusal is about the decision it was given for. By now another one may wait for its worker.
     const decided = refusal?.record ?? record;
     if (decided?.resume) await deps.releaseDecision?.(decided);
@@ -286,7 +347,10 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
       cancelStopped(record);
       return 'stopped';
     }
-    if (record.pendingTerminal) {
+    if (
+      record.pendingTerminal ||
+      (!refusal && record.preparedTerminal && record.cancellationRequestedAt == null)
+    ) {
       const recovered = await recover(record);
       if (terminal(recovered)) {
         cancelStopped(recovered, record);
@@ -328,6 +392,7 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
       if (refusal) throw new Error('Refused response changed while it was ended');
     }
     const job = await deps.jobs.getJob(responseId);
+    if (!job && (await isLost(record))) return endLost(record);
     if (!job && isReviewExpired(record, (deps.now ?? Date.now)())) return endWithoutJob(record);
     if (!job) {
       // Only an authorized channel Stop may settle a restart orphan. A review, resume,
@@ -418,7 +483,33 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
       }
       if (current.generationCreatedAt !== epoch)
         throw new Error('Response retirement journal changed');
-      if (terminal(current) || current.pendingTerminal || current.preparedTerminal) return;
+      if (terminal(current) || current.pendingTerminal) return;
+      if (current.preparedTerminal) {
+        // A lost-provider claim has fenced the worker. Stage its answer before the
+        // cleanup abort can be mistaken for a user Stop.
+        const prepared = current.preparedTerminal;
+        // A recorded Stop instead follows the ordinary cancellation path after drain.
+        if (
+          !refusal?.lost ||
+          stopped.status !== 'running' ||
+          current.cancellationRequestedAt != null
+        )
+          return;
+        if (
+          prepared.providerExecutionId !== providerExecutionId ||
+          prepared.ownerId !== providerExecutionOwnerId
+        )
+          throw new Error('Response retirement attempt changed');
+        const saved = await deps.storage.stageTerminal(
+          owner,
+          responseId,
+          { execution: current },
+          prepared,
+          { receipt: prepared },
+        );
+        if (!saved.ok) throw new Error('Response retirement receipt conflicted');
+        return;
+      }
       if (!refusal && current.cancellationRequestedAt == null)
         throw new Error('Response cancellation intent is unavailable');
       if (current.review && (!proof.checkpointNamespace || !deps.cleanupCheckpoint)) return;

@@ -44,9 +44,9 @@ import {
 import { extractMessageContent } from '../protection/adapters/messages';
 import { getPiiRegexProgramSize } from '../protection/programSize';
 import { extractChatContent } from '../protection/adapters/chat';
-import { contentFilterBlockResponse } from './contentFilter';
+import { messageFilterBlockResponse } from './contentFilter';
+import { getToolInputFragments } from '../agents/hitl/input';
 import { inspectContent } from '../protection/runtime';
-import { withArticle } from '../protection/label';
 
 function validateMessageFilterRegex(pattern: string): {
   readonly supported: boolean;
@@ -212,6 +212,9 @@ export function createMessageFilterPii(options: CreateMessageFilterPiiOptions): 
         ...extractMessageContent(answerCandidates.map((content) => ({ role: 'user', content }))),
       );
     }
+    if (req.body?.inputs != null) {
+      fragments.push(...getToolInputFragments(req.body.inputs));
+    }
     for (const file of hydratedFiles) {
       fragments.push(...extractFileContent(file));
     }
@@ -231,14 +234,7 @@ export function createMessageFilterPii(options: CreateMessageFilterPiiOptions): 
           );
     const finding = inspectContent(inspectable, { filters, legacyPii });
     if (finding != null) {
-      if (finding.detectorId !== 'legacy-pattern') {
-        res.status(400).json(contentFilterBlockResponse(finding));
-        return;
-      }
-      res.status(400).json({
-        error: 'message_filter_pii_block',
-        message: `Message contains ${withArticle(finding.label)}. Remove it and try again.`,
-      });
+      res.status(400).json(messageFilterBlockResponse(finding));
       return;
     }
     const protectedError = traversalErrors.find((error) =>

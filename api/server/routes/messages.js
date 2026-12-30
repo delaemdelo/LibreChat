@@ -20,8 +20,10 @@ const {
   requireFeedbackEnabled,
   createConversationWriteGuard,
   createContentFilter,
+  createLegacyPiiSelector,
+  messageFilterBlockResponse,
   extractFeedbackContent,
-  extractStoredMessageContent,
+  extractMessageWrite,
   assertStoredMessageMutationAllowed,
   assertChatMutationAllowed,
   assertStoredMessageBranchAllowed,
@@ -29,7 +31,8 @@ const {
   mergeUserSubmittedPaths,
   mergeUserSubmittedMessageFieldPaths,
   isContentFilterError,
-  withoutServerRecords,
+  admitSubmission,
+  handleMessageSave,
   createPrivateTextView,
   stripPrivateMessageFields,
   applyForcedRetention,
@@ -62,14 +65,20 @@ const db = require('~/models');
 const retentionStore = { stampForcedRetention: db.stampForcedRetention };
 
 const router = express.Router();
-const filterStoredMessageContent = createContentFilter({
+const getLegacyPii = createLegacyPiiSelector((req) => req.config);
+const storedMessageFilter = {
+  getLegacyPii,
+  blockResponse: messageFilterBlockResponse,
   messageCount: 1,
   onTraversalFailure: reportLocatorTraversalFailure,
   getFilters: (req) => req.config?.filters,
   getMessageRoles: (req) => [req.body?.role],
   getOpaqueFileInput: (req) => req.body,
   getFiles: db.getFiles,
-  extract: (req) => extractStoredMessageContent(req.body),
+};
+const filterStoredMessageContent = createContentFilter({
+  ...storedMessageFilter,
+  extract: (req) => extractMessageWrite(req.body),
 });
 const filterFeedbackContent = createContentFilter({
   onTraversalFailure: reportLocatorTraversalFailure,
@@ -97,6 +106,7 @@ const storedMessageMutationMiddleware = [
 
 router.use(requireJwtAuth);
 const playground = {
+  getLegacyPii,
   resolveAuthor: createPlaygroundAuthor({
     checkAccess,
     getRoleByName: db.getRoleByName,
@@ -127,7 +137,10 @@ router.post(
   requirePlayground,
   validateMessageReq,
   rejectToolCallPreviewWrites,
-  filterStoredMessageContent,
+  createContentFilter({
+    ...storedMessageFilter,
+    extract: (req) => extractMessageWrite(req.body, { playground: true }),
+  }),
   playgroundHandler(true, playground),
 );
 router.post(
@@ -380,7 +393,7 @@ router.post('/branch', configMiddleware, async (req, res) => {
     await assertStoredMessageBranchAllowed(
       {
         filters: req.config?.filters,
-        legacyPii: req.config?.messageFilter?.pii,
+        legacyPii: getLegacyPii(req),
         message: newMessage,
         user: req.user,
       },
@@ -423,6 +436,7 @@ router.post('/branch', configMiddleware, async (req, res) => {
 });
 
 const artifactEditDeps = {
+  getLegacyPii,
   getMessage: db.getMessage,
   saveMessage: db.saveMessage,
   rejectSubagentThreadWrite: rejectConversationWrite,
@@ -481,52 +495,16 @@ router.get('/:conversationId', prepareMessageRequestValidation, async (req, res)
   }
 });
 
-router.post('/:conversationId', storedMessageMutationMiddleware, async (req, res) => {
-  try {
-    if (await rejectConversationWrite(req, res, req.params.conversationId)) {
-      return;
-    }
-    /** Trace sampling and what started a turn are records only the server writes. */
-    const message = withoutServerRecords({
-      ...req.body,
-      conversationId: req.params.conversationId,
-    });
-    delete message.isUserSubmitted;
-    delete message.userSubmittedPaths;
-    delete message.userSubmittedMessageFieldPaths;
-    /** Server-private run state: a client-authored row must never seed a run's
-     * calibration or fading tiers, so the field only ever comes from the server. */
-    delete message.contextMeta;
-    const reqCtx = {
-      userId: req?.user?.id,
-      isTemporary: req.resolvedConversation?.isTemporary ?? req?.body?.isTemporary,
-      expiredAt: req.resolvedConversation?.expiredAt,
-      interfaceConfig: req?.config?.interfaceConfig,
-    };
-    const savedMessage = await db.saveMessage(
-      reqCtx,
-      { ...message, user: req.user.id, isUserSubmitted: true },
-      { context: 'POST /api/messages/:conversationId' },
-    );
-    if (!savedMessage) {
-      return res.status(400).json({ error: 'Message not saved' });
-    }
-    const conversationUpdate = {
-      conversationId: savedMessage.conversationId,
-      ...(message.endpoint !== undefined && { endpoint: savedMessage.endpoint }),
-      ...(message.model !== undefined && { model: savedMessage.model }),
-      ...(message.iconURL !== undefined && { iconURL: savedMessage.iconURL }),
-    };
-    await db.saveConvo(reqCtx, conversationUpdate, {
-      context: 'POST /api/messages/:conversationId',
-      ...(savedMessage._id != null ? { appendMessageIds: [savedMessage._id] } : {}),
-    });
-    res.status(201).json(toClientMessage(savedMessage));
-  } catch (error) {
-    logger.error('Error saving message:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
+router.post('/:conversationId', storedMessageMutationMiddleware, (req, res) =>
+  handleMessageSave(req, res, {
+    logger,
+    admitSubmission,
+    toClientMessage,
+    saveConvo: db.saveConvo,
+    saveMessage: db.saveMessage,
+    rejectConversationWrite,
+  }),
+);
 
 router.get('/:conversationId/:messageId', validateMessageReq, async (req, res) => {
   try {
@@ -549,9 +527,11 @@ router.get('/:conversationId/:messageId/parts/:partIndex', readToolCallPart);
 router.get('/:conversationId/:messageId/subagent-calls', readSubagentAttachmentCalls);
 
 const messageEditDeps = {
+  getLegacyPii,
   getMessages: db.getMessages,
   updateMessage: db.updateMessage,
   countTokens,
+  admitSubmission,
   mergeQuotedTextForCount,
   assertStoredMessageMutationAllowed,
   assertChatMutationAllowed,

@@ -86,6 +86,8 @@ export type PtcToolCallEvent = {
   args?: string;
   /** Truncated failure message. `error` status only. */
   error?: string;
+  /** `error` status only: the rules refused the call, so its tool never ran. */
+  refused?: true;
   /** Wall-clock time the inner call took. Settle events only. */
   durationMs?: number;
   runId?: string;
@@ -269,6 +271,7 @@ export type TSteerAppliedEvent = {
     /** Quoted excerpts steered with the message (mirrors `SteerContentPart`,
      *  which cannot be imported here without a module cycle). */
     quotes?: string[];
+    pluginContext?: Array<{ plugin: string; text: string }>;
   };
   responseMessageId?: string;
   conversationId?: string;

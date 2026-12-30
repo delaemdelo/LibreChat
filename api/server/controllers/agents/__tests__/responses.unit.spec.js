@@ -213,6 +213,7 @@ jest.mock('~/server/services/ApiKeys/grants', () => ({
 jest.mock('~/server/services/Config', () => ({ getAppConfig: jest.fn() }));
 
 jest.mock('@librechat/api', () => ({
+  createTextKeyReader: () => jest.fn(),
   createToolValueReader: () => jest.fn(),
   createAgentModelHandlers: (deps) =>
     jest.requireActual('@librechat/api').createAgentModelHandlers(deps),
@@ -233,8 +234,8 @@ jest.mock('@librechat/api', () => ({
       .createRemoteUsageSettlement(...args, require('@librechat/api')),
   setUpRemoteAgentRun: (...args) =>
     jest.requireActual('@librechat/api').setUpRemoteAgentRun(...args, require('@librechat/api')),
-  createPrivateTextCipher: (...args) =>
-    jest.requireActual('@librechat/api').createPrivateTextCipher(...args),
+  createOwnerTextFactory: (...args) =>
+    jest.requireActual('@librechat/api').createOwnerTextFactory(...args),
   discoverRemoteHandoffs: (...args) =>
     jest.requireActual('@librechat/api').discoverRemoteHandoffs(...args, require('@librechat/api')),
   resolveRemoteSubagents: (...args) =>
@@ -249,6 +250,7 @@ jest.mock('@librechat/api', () => ({
     jest.requireActual('@librechat/api').createMarketplaceAwareAgentLoader(...args),
   isGranted: (...args) => mockIsGranted(...args),
   createKeyRunRecorder: jest.requireActual('@librechat/api').createKeyRunRecorder,
+  createProcessPresence: jest.requireActual('@librechat/api').createProcessPresence,
   collectModelBoundAgentFiles: (...args) =>
     jest.requireActual('@librechat/api').collectModelBoundAgentFiles(...args),
   projectsAccessFor: () => async () => true,
@@ -639,6 +641,7 @@ jest.mock('~/server/services/MCP', () => ({
 
 jest.mock('~/config', () => ({
   getMCPManager: jest.fn().mockReturnValue({}),
+  getFlowStateManager: jest.fn().mockReturnValue({}),
 }));
 
 jest.mock('~/server/services/Files/permissions', () => ({
@@ -651,6 +654,7 @@ jest.mock('~/server/services/Endpoints/agents/skillDeps', () => ({
   getSkillToolDeps: mockGetSkillToolDeps,
   getSkillDbMethods: jest.fn(() => ({})),
   canAuthorSkillFiles: mockCanAuthorSkillFiles,
+  findPluginSkillIds: jest.fn(async () => []),
   withDeploymentSkillIds: jest.fn((ids = []) => ids),
   buildAgentToolContext: mockBuildAgentToolContext,
   resolveMemoryAvailability: mockResolveMemoryAvailability,
@@ -722,6 +726,18 @@ jest.mock('~/models', () => ({
 }));
 
 let mockGlobalDiscoveredAgentConfigs = null;
+
+/** A run whose only model call reports what it used, after `work`. */
+const mockReportedRun =
+  (work = async () => {}) =>
+  async ({ customHandlers }) => ({
+    processStream: async () => {
+      await work();
+      await customHandlers.on_chat_model_end.handle('on_chat_model_end', {
+        output: { usage_metadata: { input_tokens: 10, output_tokens: 5 } },
+      });
+    },
+  });
 
 describe('createResponse controller', () => {
   let createResponse;
@@ -1237,6 +1253,8 @@ describe('createResponse controller', () => {
       endpointTokenConfig: { 'custom-model': { prompt: 7 } },
       agentContextAttachments: [{ file_id: 'member-file' }],
     };
+    let work = async () => {};
+    require('@librechat/api').createRun.mockImplementationOnce(mockReportedRun(() => work()));
     setUpSubagents.mockImplementationOnce(async ({ rootConfigs, agentToolContexts }, host) => {
       const register = () =>
         agentToolContexts.set(
@@ -1259,14 +1277,12 @@ describe('createResponse controller', () => {
             },
           },
         ];
-        require('@librechat/api').createRun.mockResolvedValueOnce({
-          processStream: async () => {
-            expect(mockApplyContextToAgent).not.toHaveBeenCalledWith(
-              expect.objectContaining({ agentId: memberConfig.id }),
-            );
-            await rootConfigs[0].lazySubagentConfigs[0].resolve();
-          },
-        });
+        work = async () => {
+          expect(mockApplyContextToAgent).not.toHaveBeenCalledWith(
+            expect.objectContaining({ agentId: memberConfig.id }),
+          );
+          await rootConfigs[0].lazySubagentConfigs[0].resolve();
+        };
       }
     });
     req.config.endpoints.agents.capabilities = ['subagents'];
@@ -3919,6 +3935,10 @@ describe('createResponse controller', () => {
   });
 
   describe('token usage recording - non-streaming', () => {
+    beforeEach(() => {
+      require('@librechat/api').createRun.mockImplementationOnce(mockReportedRun());
+    });
+
     it('should call recordCollectedUsage after successful non-streaming completion', async () => {
       await createResponse(req, res);
 
@@ -4067,6 +4087,7 @@ describe('createResponse controller', () => {
       api.validateResponseRequest.mockReturnValue({
         request: { model: 'agent-123', input: 'Hello', stream: true },
       });
+      require('@librechat/api').createRun.mockImplementationOnce(mockReportedRun());
     });
 
     it('should call recordCollectedUsage after successful streaming completion', async () => {
@@ -4353,7 +4374,7 @@ describe('createResponse controller', () => {
     );
 
     it.each([false, true])(
-      'cancels protected remote provider work without persisting late output: stream=%s',
+      'cancels protected remote provider work and keeps the question without late output: stream=%s',
       async (stream) => {
         let started;
         let release;
@@ -4392,8 +4413,11 @@ describe('createResponse controller', () => {
           release();
           await request;
           expect(completed(res, stream)?.status).not.toBe('completed');
-          expect(db.saveMessage).not.toHaveBeenCalled();
-          expect(db.saveConvo).not.toHaveBeenCalled();
+          /** The question was stored as the provider was asked. */
+          expect(db.saveMessage.mock.calls.map(([, message]) => message)).toEqual([
+            expect.objectContaining({ isCreatedByUser: true }),
+          ]);
+          expect(JSON.stringify(db.saveMessage.mock.calls)).not.toContain('Approved answer');
           expect(fixture.provider).toHaveBeenCalledTimes(1);
           expect(JSON.stringify([res.json.mock.calls, res.write.mock.calls])).not.toContain(
             'Approved answer',

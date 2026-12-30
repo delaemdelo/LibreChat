@@ -1,6 +1,7 @@
 import { logger } from '@librechat/data-schemas';
 import { FileSources, mergeFileConfig, hasModelReadableText } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
+import type { SentAttachmentHandler } from './encode/utils';
 import type { TokenCountFn } from '~/utils/text';
 import type { TurnCaller } from '~/agents/scope';
 import type { RequestBody } from '~/types';
@@ -17,6 +18,20 @@ export type TextCaller = TurnCaller & { body?: Pick<RequestBody, 'fileTokenLimit
  * its empty text so the UI still renders the attachment on its own.
  */
 export const ATTACHMENT_ONLY_TEXT = 'Please refer to the attached file(s).';
+
+/**
+ * Names the files of a message that the model gets no content of, because only tools open them.
+ * The notes of those tools list every file of the chat; this tells which message brought which.
+ * Built from the message alone, so it reads the same on every later turn.
+ */
+export function describeToolFiles(
+  files: readonly ({ filename?: string; llmDeliveryPath?: string | null } | null | undefined)[],
+): string | undefined {
+  const names = files.flatMap((file) =>
+    file?.llmDeliveryPath === 'none' && file.filename ? [JSON.stringify(file.filename)] : [],
+  );
+  return names.length ? `Files attached to this message: ${names.join(', ')}` : undefined;
+}
 
 /**
  * Title-generation input for a turn the user sent without typing anything.
@@ -61,13 +76,17 @@ export function resolveFileTokenLimit(
 export async function extractFileContext({
   attachments,
   req,
+  onSentFile,
   tokenCountFn,
 }: {
   attachments: readonly (Pick<TFile, 'text' | 'textFormat' | 'filename'> & {
+    file_id?: string;
     source?: string;
     llmDeliveryPath?: string;
   })[];
   req?: TextCaller;
+  /** Receives each file whose text is in the result. */
+  onSentFile?: SentAttachmentHandler;
   tokenCountFn: TokenCountFn;
 }): Promise<string | undefined> {
   if (!attachments || attachments.length === 0) {
@@ -108,6 +127,7 @@ export async function extractFileContext({
       }
 
       resultText += `${!resultText ? 'Attached document(s):\n```md' : '\n\n---\n\n'}# "${file.filename}"\n${limitedText}\n`;
+      onSentFile?.(file);
     }
   }
 

@@ -28,6 +28,8 @@ export interface AskAnswerView {
   errored: boolean;
   /** Whether it failed because the user's balance is empty. */
   exhausted?: boolean;
+  /** Whether it failed because nothing could run the agent. */
+  unavailable?: boolean;
   canSubmit: boolean;
   toggleChecked: (index: number) => void;
   /** Submits the checked options, folding in any free-form text. */
@@ -105,6 +107,7 @@ function QuestionPanel({
     locked,
     errored,
     exhausted,
+    unavailable,
     toggleChecked,
     canSubmit,
     submit,
@@ -139,6 +142,8 @@ function QuestionPanel({
   }
 
   const composerHasText = composerText.trim().length > 0;
+  const refused = unavailable ? 'com_ui_approval_not_sent' : 'com_ui_ask_answer_error';
+  const failure = exhausted ? 'com_error_token_balance_hidden' : refused;
 
   return (
     <div className="absolute bottom-full z-10 mb-2 w-full">
@@ -155,11 +160,11 @@ function QuestionPanel({
       >
         <div className="text-text-secondary flex shrink-0 items-start justify-between gap-2 p-1 ps-2">
           <div className="max-h-[24vh] min-w-0 overflow-y-auto pt-1">
-            <p className="text-text-primary text-sm font-medium wrap-anywhere">
+            <p className="text-text-primary text-sm font-medium wrap-anywhere whitespace-pre-wrap">
               {liveAsk.question.question}
             </p>
             {liveAsk.question.description != null && liveAsk.question.description.length > 0 && (
-              <p className="text-text-secondary mt-1 text-sm wrap-anywhere">
+              <p className="text-text-secondary mt-1 text-sm wrap-anywhere whitespace-pre-wrap">
                 {liveAsk.question.description}
               </p>
             )}
@@ -184,7 +189,7 @@ function QuestionPanel({
             className="text-text-warning flex shrink-0 items-center gap-1.5 px-2 pt-1 text-xs"
           >
             <TriangleAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {localize(exhausted ? 'com_error_token_balance_hidden' : 'com_ui_ask_answer_error')}
+            {localize(failure)}
           </div>
         )}
         <div className="flex shrink-0 items-center justify-between gap-2 p-2">

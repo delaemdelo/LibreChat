@@ -18,6 +18,7 @@ import {
   isImageVisionTool,
   hasToolCallPreview,
   getToolCallPreviewRevision,
+  getPendingToolInput,
   getPendingToolApproval,
 } from 'librechat-data-provider';
 import type { PartMetadata, TMessageContentParts } from 'librechat-data-provider';
@@ -35,9 +36,9 @@ import {
   isDroppedFileAttachment,
 } from './parts/Attachment';
 import { getActivityLabelPart, getActivityLabelText } from '../core/parts/activityLabels';
-import { HostedQuestion, HostedToolApproval } from './approval/hosted';
+import { HostedQuestion, HostedToolApproval, HostedToolInput } from './approval/hosted';
+import { getAskUserQuestionPart, getSubmittedAskAnswer } from '../core/parts/questions';
 import { isBashProgrammaticToolCall } from '../core/parts/routing';
-import { getAskUserQuestionPart } from '../core/parts/questions';
 import Reasoning, { ReasoningMarker } from './parts/Reasoning';
 import BackgroundTaskCall from './parts/BackgroundTaskCall';
 import FileAuthoringCall from './parts/FileAuthoringCall';
@@ -48,6 +49,7 @@ import AskUserQuestionCall from './parts/ask/Call';
 import { getPartKeyIndex } from '../core/content';
 import { WebSearchCall } from './parts/WebSearch';
 import ErrorMessage from './errors/ErrorMessage';
+import { isNotRun } from '../core/parts/outcome';
 import ReadFileCall from './parts/ReadFileCall';
 import SubagentCall from './parts/SubagentCall';
 import AgentHandoff from './parts/AgentHandoff';
@@ -318,10 +320,14 @@ const buildTools = (): Record<string, ToolRenderer> => ({
   gemini_image_gen: renderImageGen,
   /** Dedicated Q&A record: the generic tool card would label the
    *  interrupt-resolved call "cancelled" and dump raw JSON args. */
-  ask_user_question: ({ toolCall, isSubmitting, showCursor, onToolExpand }) => (
+  ask_user_question: ({ part, toolCall, isSubmitting, showCursor, onToolExpand }) => (
     <AskUserQuestionCall
       args={toolCall.args}
-      output={typeof toolCall.output === 'string' ? toolCall.output : ''}
+      output={
+        typeof toolCall.output === 'string' && toolCall.output
+          ? toolCall.output
+          : (getSubmittedAskAnswer(part) ?? '')
+      }
       toolCallId={toolCall.id}
       isSubmitting={isSubmitting}
       runStepStatus={toolCall.runStepStatus}
@@ -477,6 +483,7 @@ const renderDefaultTool: ToolRenderer = ({
     name={toolCall.name || ''}
     info={info}
     matchInfo={matchInfo}
+    inputs={toolCall.inputs}
     toolCallId={toolCallId}
     output={toolCall.clientToolCall ? toolCall.output : (toolCall.output ?? '')}
     clientToolCall={toolCall.clientToolCall}
@@ -487,6 +494,7 @@ const renderDefaultTool: ToolRenderer = ({
     isLast={isLast}
     hideAttachments={hideAttachments}
     onExpand={onToolExpand}
+    notRun={isNotRun(toolCall)}
     runStepStatus={
       toolCall.backgroundTask?.cancelled === true ? 'cancelled' : toolCall.runStepStatus
     }
@@ -552,8 +560,8 @@ function WorkspaceNotice({ label }: { label: NoticeLabel }) {
 
 /**
  * Every agent tool call's card sits in its preparation frame, which shows what the tool is doing
- * before it has anything to report. A call paused for approval also gets the controls, whatever
- * card draws it, while it has nothing to show yet.
+ * before it has anything to report. A call paused for approval or by a question of its tool also
+ * gets the controls, whatever card draws it, while it has nothing to show yet.
  */
 const wrapTool = (
   card: ReactNode,
@@ -577,7 +585,14 @@ const wrapTool = (
   );
   const approval = getPendingToolApproval(toolCall);
   if (approval == null) {
-    return framed;
+    return getPendingToolInput(toolCall) != null && toolCall.runStepStatus == null ? (
+      <>
+        {framed}
+        <HostedToolInput inputs={toolCall.inputs} toolCallId={toolCall.id ?? ''} />
+      </>
+    ) : (
+      framed
+    );
   }
   return (
     <>
@@ -709,6 +724,7 @@ const build = (): PartRenderers => ({
         steer={part[ContentTypes.STEER]}
         files={part.files}
         quotes={part.quotes}
+        pluginContext={part.pluginContext}
         steerId={part.steerId}
         createdAt={part.createdAt}
         isSubmitting={isSubmitting}

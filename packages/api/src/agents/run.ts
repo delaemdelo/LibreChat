@@ -17,6 +17,7 @@ import {
   KnownEndpoints,
   EModelEndpoint,
   FIND_SUBSCRIPTIONS,
+  SUBSCRIBE,
   ReasoningEffort,
   MAX_SUBAGENT_DEPTH,
   MAX_SUBAGENT_RUN_CONFIGS,
@@ -89,6 +90,7 @@ import type { ToolInputValidationError } from '~/agents/toolValidation';
 import type { RunGrantExecution } from '~/agents/authority/execution';
 import type { RunGrantPolicyError } from '~/agents/authority/policy';
 import type { LiveCodeApprovalModeSource } from '~/agents/hitl/byom';
+import type { PluginHookSourceOptions } from '~/agents/hooks/source';
 import type { ScheduledPauseGap } from '~/agents/hitl/admission';
 import type { LangfuseTraceContext } from '~/langfuse/identity';
 import type { ResolvedAlwaysApplySkill } from '~/agents/skills';
@@ -106,6 +108,7 @@ import type { SessionSend } from './sessions/contract';
 import type { RunFileSession } from './files/session';
 import type { RunFileMembers } from './files/members';
 import type { SessionTools } from './sessions/tools';
+import type { ToolNames } from '~/agents/hitl/names';
 import type { PromptClock } from './contextUpdates';
 import type { GoogleServiceKey } from '~/utils/key';
 import type { SdkAgentRuntimeLoader } from './sdk';
@@ -174,6 +177,13 @@ import {
   registerA2APausedTasks,
 } from './a2a';
 import {
+  getSummaryKey,
+  getBedrockSummaryOptions,
+  getBedrockSummaryAuth,
+  loadSummaryServiceKey,
+  resolveSummaryCredentials,
+} from './summarizer';
+import {
   isHITLEnabled,
   resolveToolApprovalPolicy,
   isToolApprovalPauseCapable,
@@ -210,6 +220,12 @@ import {
   isSteerTerminalContinuationSupported,
 } from '~/agents/steering/runtime';
 import {
+  removeRunTools,
+  resolveRunApproval,
+  createFollowCheck,
+  createAutomationReview,
+} from '~/agents/automations/approval';
+import {
   assertCalculatorSurface,
   createCalculatorProtection,
   protectCalculatorHandler,
@@ -235,11 +251,6 @@ import {
   createAskUserQuestionTool,
 } from '~/agents/hitl/askUserQuestionTool';
 import {
-  removeRunTools,
-  resolveRunApproval,
-  createAutomationReview,
-} from '~/agents/automations/approval';
-import {
   createRunFileTools,
   eventOnlyRunFileTools,
   isRunFileSharingSupported,
@@ -251,13 +262,13 @@ import {
 import { applyCustomHandoffPromptKeyCompatibility } from '~/agents/handoffPromptKeyCompatibility';
 import { buildPromptCacheKey, PROMPT_CACHE_MARKER_FIELDS } from '~/endpoints/openai/promptCache';
 import { getAzureModelConfig, getOpenAIEndpointParameters } from '~/endpoints/openai/parameters';
-import { getSummaryKey, loadSummaryServiceKey, resolveSummaryCredentials } from './summarizer';
 import { isSessionReadTool, SEND_MESSAGE, sessionSendApprovalAsks } from './sessions/contract';
 import { stripIntentFromToolRegistry, stripIntentFromToolDefinitions } from '~/agents/intent';
 import { getProviderConfig, resolveToolNameMaxLength } from '~/endpoints/config/providers';
 import { createAgentToolApprovalSession, bindRunToolApprovalSession } from './hitl/modes';
 import { createSdkAgentRun, resolveSdkAgentBinding, SdkAgentRuntimeError } from './sdk';
 import { interruptToolHandler, supportsRunInterruption } from '~/agents/steering/tools';
+import { getAgentCheckpointer, readCheckpointMessages } from '~/agents/checkpointer';
 import { ARTIFACT_WRITE_TOOL_NAMES, INSPECT_ARTIFACT } from '~/exhibit/tools/names';
 import { formatRunDateContext, hasConversationDateContext } from './contextUpdates';
 import { createSafeUser, createSafeAgent, toSendableParameters } from '~/utils/env';
@@ -270,16 +281,18 @@ import { buildAgentInitialToolSessions } from '~/agents/codeFilesSession';
 import { getGoogleReverseProxyUrl } from '~/endpoints/google/initialize';
 import { getDirectDispatcher, getProxyDispatcher } from '~/utils/proxy';
 import { buildEffectiveToolApprovalPolicy } from '~/agents/hitl/allow';
+import { createToolNames, withPresentName } from '~/agents/hitl/names';
 import { supportsQueuedCompaction } from '~/agents/queuedCompaction';
 import { isObjectOption, isTransportOption } from '~/app/rebinding';
 import { prepareQueuedCodeFileContext } from '~/files/code/queued';
 import { shareDeferredDefinitions } from '~/agents/deferral';
 import { buildToolApprovalHooks } from '~/agents/hitl/hooks';
-import { getAgentCheckpointer } from '~/agents/checkpointer';
 import { getReasoningReplayTarget } from './reasoningReplay';
 import { usesVertexAI } from '~/endpoints/anthropic/vertex';
 import { getPluginHookSource } from '~/agents/hooks/source';
 import { getOpenAIConfig } from '~/endpoints/openai/config';
+import { isSkillPrimeCall, skillPrimeBody } from './skills';
+import { removeDeniedProviderTools } from '~/agents/search';
 import { createMCPSignInToolTracker } from './hitl/signin';
 import { createStepBudgetHook } from '~/agents/stepBudget';
 import { buildHITLRunWiring } from '~/agents/hitl/runtime';
@@ -291,18 +304,22 @@ import { limitToolSurfaceForModel } from '~/tools/clamp';
 import { isSubscribeTool } from '~/agents/events/names';
 import { getProviderAddress } from '~/app/destinations';
 import { buildLangfuseConfig } from '~/langfuse/config';
+import { getMaxQuestionRounds } from '~/mcp/questions';
 import { createRunFileMembers } from './files/members';
 import { getCustomEndpointConfig } from '~/app/config';
 import { isStableContextEnabled } from './promptCache';
+import { applyRulesToCode } from '~/agents/hitl/code';
 import { getToolDispatch } from './turnContext/tools';
 import { applySessionSpend } from './sessions/budget';
 import { getSafeErrorMetadata } from '~/utils/errors';
+import { createToolProfiler } from './hooks/profile';
 import { applyTestRunHook } from '~/agents/testHook';
 import { frameDynamicInstructions } from './tail';
+import { askingToolHandler } from './hitl/input';
 import { getToolNameAliases } from '~/mcp/alias';
 import { reportCauses } from '~/insights/tools';
 import { getRunSecrets } from './host/context';
-import { skillPrimeBody } from './skills';
+import { endRefusedCalls } from './hitl/kept';
 
 /** Expected shape of JSON tool search results */
 interface ToolSearchJsonResult {
@@ -431,10 +448,12 @@ export function getRunDiscoveredTools(run: RunDiscoverySnapshot): string[] {
  * Works with TPayload (raw message objects) so it can run before formatAgentMessages.
  *
  * @param payload - The raw conversation message payload
+ * @param picked - Collects user-picked names during the same pass.
  * @returns Set of skill names that were previously invoked
  */
 export function extractInvokedSkillsFromPayload(
   payload: Array<Partial<{ role: string; content: unknown }>>,
+  picked?: Set<string>,
 ): Set<string> {
   const invokedSkills = new Set<string>();
 
@@ -456,7 +475,8 @@ export function extractInvokedSkillsFromPayload(
       ) {
         continue;
       }
-      const toolCall = (part as { tool_call?: { name?: string; args?: unknown } }).tool_call;
+      const toolCall = (part as { tool_call?: { id?: string; name?: string; args?: unknown } })
+        .tool_call;
       if (toolCall?.name !== Constants.SKILL_TOOL) {
         continue;
       }
@@ -474,6 +494,9 @@ export function extractInvokedSkillsFromPayload(
       const skillName = args?.skillName;
       if (typeof skillName === 'string' && skillName.length > 0) {
         invokedSkills.add(skillName);
+        if (picked && isSkillPrimeCall(toolCall.id ?? '')) {
+          picked.add(skillName);
+        }
       }
     }
   }
@@ -1193,12 +1216,39 @@ function expandTransportURL(url: string, targetsAzure: boolean): string {
     .join('');
 }
 
+function hasUnresolvedAzureURL(url: string): boolean {
+  return splitAzureURLTemplates(url).some(
+    (part, index) => index % 2 === 0 && hasUnresolvedPlaceholder(part),
+  );
+}
+
+const SUMMARY_OPTIONS = ['apiKey', 'baseURL'];
+const KEY_OPTIONS = ['apiKey'];
+const AZURE_PATH_OPTIONS = [
+  'azureOpenAIApiKey',
+  'azureOpenAIApiDeploymentName',
+  'azureOpenAIApiVersion',
+  'azureOpenAIBasePath',
+];
+const AZURE_CLIENT_OPTIONS = [...AZURE_PATH_OPTIONS, 'azureOpenAIApiInstanceName'];
+const AZURE_KEY_OPTIONS = [...SUMMARY_OPTIONS, 'azureOpenAIApiKey'];
+const AZURE_SUMMARY_OPTIONS = [...SUMMARY_OPTIONS, ...AZURE_CLIENT_OPTIONS];
+const BEDROCK_CLIENT_OPTIONS = ['bedrockBearerToken', 'endpointHost', 'region'];
+const BEDROCK_SUMMARY_OPTIONS = [
+  ...BEDROCK_CLIENT_OPTIONS,
+  'bedrockApiKey',
+  'bedrockApiSecret',
+  'bedrockApiSessionToken',
+  'profile',
+];
+
 /**
  * Admin-authored transport values may reference environment variables, as endpoint credentials
  * do. Expanded once, before resolution and before the parameters are layered over the client.
  */
 function expandSummarizationTransport(
   parameters: SummarizationConfig['parameters'],
+  options: readonly string[],
   targetsAzure: boolean,
 ): SummarizationConfig['parameters'] {
   if (!isPlainObject(parameters)) {
@@ -1206,11 +1256,20 @@ function expandSummarizationTransport(
   }
   const params = parameters as Record<string, unknown>;
   const expanded: Record<string, unknown> = { ...params };
-  if (typeof params.apiKey === 'string') {
-    expanded.apiKey = extractEnvVariable(params.apiKey);
+  /** Keep expanding shared options for every client, but only require the ones it reads. */
+  for (const key of SUMMARY_OPTIONS) {
+    const value = params[key];
+    if (!options.includes(key) && typeof value === 'string') {
+      expanded[key] = extractEnvVariable(value);
+    }
   }
-  if (typeof params.baseURL === 'string') {
-    expanded.baseURL = expandTransportURL(params.baseURL, targetsAzure);
+  for (const key of options) {
+    const value = params[key];
+    if (typeof value !== 'string') {
+      continue;
+    }
+    expanded[key] =
+      key === 'baseURL' ? expandTransportURL(value, targetsAzure) : extractEnvVariable(value);
   }
   if (isPlainObject(params.configuration) && typeof params.configuration.baseURL === 'string') {
     expanded.configuration = {
@@ -1219,6 +1278,40 @@ function expandSummarizationTransport(
     };
   }
   return expanded as SummarizationConfig['parameters'];
+}
+
+/** Validate only the settings read by the selected client, including model-selected Responses. */
+function hasUnavailableSummaryOption(
+  options: readonly string[],
+  parameters: SummarizationConfig['parameters'],
+  original: SummarizationConfig['parameters'],
+  targetsAzure: boolean,
+  tenantId?: string,
+): boolean {
+  if (!parameters) {
+    return false;
+  }
+  for (const key of options) {
+    const value = parameters[key];
+    if (typeof value !== 'string') {
+      continue;
+    }
+    const unresolved =
+      targetsAzure && key === 'baseURL'
+        ? hasUnresolvedAzureURL(value)
+        : hasUnresolvedPlaceholder(value);
+    if (unresolved || isUserProvided(value) || !isNonEmptyString(value)) {
+      const raw = original?.[key];
+      const variable =
+        typeof raw === 'string' && raw.trim().match(/^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/)?.[0];
+      warnUnresolvedSummarization(
+        `Summarization is disabled: "summarization.parameters.${key}"${variable ? ` (${variable})` : ''} needs a value set on the server.`,
+        tenantId,
+      );
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1418,6 +1511,21 @@ function isSameAddress(left: string, right: string | undefined): boolean {
   return left.replace(/\/+$/, '') === right?.replace(/\/+$/, '');
 }
 
+/** The Azure SDK uses a resolved base path and deployment before consulting the instance name. */
+function azureClientOptions(
+  env: Environment,
+  parameters: SummarizationConfig['parameters'],
+  client?: Record<string, unknown>,
+): string[] {
+  const path =
+    parameters?.azureOpenAIBasePath ?? client?.azureOpenAIBasePath ?? env.AZURE_OPENAI_BASE_PATH;
+  const deployment =
+    parameters?.azureOpenAIApiDeploymentName ??
+    client?.azureOpenAIApiDeploymentName ??
+    env.AZURE_OPENAI_API_DEPLOYMENT_NAME;
+  return path && deployment ? AZURE_PATH_OPTIONS : AZURE_CLIENT_OPTIONS;
+}
+
 /** Why nothing is sent to an address the parameters name without a key that may go there. */
 const NO_SUMMARY_KEY =
   'the address in "summarization.parameters" needs an API key set with it, or one the server sets for that endpoint.';
@@ -1606,9 +1714,9 @@ function resolveAzureSummarization(
   const sourceOptions = source?.model_parameters as Partial<t.OAIClientOptions> | undefined;
   const overridden = storedTransport && overrides.baseURL != null;
   const leavesTarget = address != null && leavesAzureTarget(address, target);
-  let apiKey = overrides.apiKey ?? target.azureOptions.azureOpenAIApiKey;
+  let apiKey = ownKey ?? target.azureOptions.azureOpenAIApiKey;
   if (address != null) {
-    apiKey = getSummaryKey(parameters, ownKey ?? target.azureOptions.azureOpenAIApiKey);
+    apiKey = getSummaryKey(parameters, apiKey);
     if (apiKey == null || (isKeyWithheld && (ownKey != null || leavesTarget))) {
       warnUnresolvedSummarization(
         `Summarization with Azure OpenAI model "${model}" is disabled: ${NO_SUMMARY_KEY}`,
@@ -1631,10 +1739,7 @@ function resolveAzureSummarization(
         typeof value === 'string' && (isUserProvided(value) || hasUnresolvedPlaceholder(value)),
     ) ||
     isUserProvided(resolvedBaseURL) ||
-    (resolvedBaseURL != null &&
-      splitAzureURLTemplates(resolvedBaseURL).some(
-        (segment, index) => index % 2 === 0 && hasUnresolvedPlaceholder(segment),
-      ))
+    (resolvedBaseURL != null && hasUnresolvedAzureURL(resolvedBaseURL))
   ) {
     warnUnresolvedSummarization(
       `Summarization with Azure OpenAI model "${model}" is disabled: it needs a server-configured Azure OpenAI API key and base URL.`,
@@ -2192,7 +2297,7 @@ function resolveSummarizationProvider(
      */
     if (customEndpointConfig.provider === EModelEndpoint.anthropic) {
       const { llmConfig } = getAnthropicLLMConfig(apiKey, {
-        modelOptions: {},
+        modelOptions: target.model ? { model: target.model } : {},
         proxy: process.env.PROXY ?? undefined,
         reverseProxyUrl: baseURL,
         withholdVariables: true,
@@ -2232,16 +2337,16 @@ function resolveSummarizationProvider(
      * that the main agent relied on. `proxy` is forwarded so outbound proxy
      * dispatchers (`PROXY` env var) apply to cross-endpoint summarization.
      */
-    const {
-      llmConfig,
-      configOptions,
-      provider: detectedProvider,
-    } = getOpenAIConfig(
+    const options = getOpenAIConfig(
       apiKey,
       {
         reverseProxyUrl: baseURL,
         requestIdentity: { userId: headerContext.user?.id, tenantId: headerContext.user?.tenantId },
-        ...(isGpt6Cyber(target.model) ? { modelOptions: { model: target.model } } : {}),
+        ...(target.model &&
+        (isGpt6Cyber(target.model) ||
+          customEndpointConfig.customParams?.defaultParamsEndpoint === EModelEndpoint.anthropic)
+          ? { modelOptions: { model: target.model } }
+          : {}),
         proxy: process.env.PROXY ?? null,
         withholdVariables: true,
         storedEndpoint,
@@ -2255,6 +2360,8 @@ function resolveSummarizationProvider(
       },
       rawProvider,
     );
+    removeDeniedProviderTools(appConfig.endpoints?.[EModelEndpoint.agents]?.toolApproval, options);
+    const { llmConfig, configOptions, provider: detectedProvider } = options;
     const { apiKey: resolvedApiKey, ...llmConfigOverrides } = llmConfig;
     const clientOverrides: SummarizationClientOverrides = { ...llmConfigOverrides };
     if (typeof resolvedApiKey === 'string') {
@@ -2438,15 +2545,59 @@ function shapeSummarizationConfig(
   const targetsAzure =
     rawProvider === EModelEndpoint.azureOpenAI ||
     (agentEndpoint === EModelEndpoint.azureOpenAI && config?.provider == null);
-  const userParameters = expandSummarizationTransport(named, targetsAzure);
+  const selfAzureModel =
+    agentEndpoint === EModelEndpoint.azureOpenAI &&
+    (model === fallbackModel || model === agent?.model);
+  const providerName = rawProvider?.toLowerCase();
+  let options = KEY_OPTIONS;
+  if (targetsAzure) {
+    options = AZURE_SUMMARY_OPTIONS;
+  } else if (providerName === Providers.BEDROCK) {
+    options = BEDROCK_SUMMARY_OPTIONS;
+  }
+  const userParameters = expandSummarizationTransport(
+    config?.enabled === false ? undefined : named,
+    options,
+    targetsAzure,
+  );
+  const selfBedrock = providerName === Providers.BEDROCK && fallbackProvider === Providers.BEDROCK;
+  const summaryAuth = selfBedrock ? getBedrockSummaryAuth(process.env, userParameters) : undefined;
+  let required: string[] | undefined;
+  if (targetsAzure) {
+    /** Responses uses the native key only as a fallback. Chat also reads it on its own client. */
+    required = isNonEmptyString(userParameters?.apiKey) ? SUMMARY_OPTIONS : AZURE_KEY_OPTIONS;
+  } else if (providerName === Providers.BEDROCK) {
+    /** A ready client already has its region and host unless summary credentials replace it. */
+    const inherited: Record<string, unknown> | undefined = agent?.model_parameters;
+    const keepsClient = selfBedrock && inherited?.client != null && !summaryAuth;
+    required = keepsClient ? undefined : BEDROCK_CLIENT_OPTIONS;
+  }
+  if (
+    required != null &&
+    hasUnavailableSummaryOption(
+      required,
+      userParameters,
+      named,
+      targetsAzure,
+      headerContext.tenantId,
+    )
+  ) {
+    return {
+      enabled: false,
+      config: {
+        provider: rawProvider,
+        model,
+        parameters: undefined,
+        reserveRatio: config?.reserveRatio,
+      },
+      contextPruning: config?.contextPruning as ContextPruningConfig | undefined,
+    };
+  }
   /** Compared before variables are expanded, as librechat.yaml holds them. */
   const storedTransport = isStoredSummarization(appConfig, config?.parameters);
   const needsOwnKey =
     storedTransport && appConfig != null && sendsOperatorCredential(appConfig, config?.parameters);
 
-  const selfAzureModel =
-    agentEndpoint === EModelEndpoint.azureOpenAI &&
-    (model === fallbackModel || model === agent?.model);
   const transportOverrides = summarizationTransportOverrides(userParameters);
   const azureSource = selfAzureModel && agent ? azureSummarizationSource(agent) : undefined;
   const azureAddress =
@@ -2455,6 +2606,7 @@ function shapeSummarizationConfig(
   const overridesAzureTransport =
     transportOverrides.baseURL != null ||
     transportOverrides.apiKey != null ||
+    isNonEmptyString(userParameters?.azureOpenAIApiKey) ||
     typeof userParameters?.useResponsesApi === 'boolean' ||
     (azureSource != null && azureAddress != null && leavesAzureTarget(azureAddress, azureSource));
   const selectsAzureDeployment =
@@ -2520,6 +2672,43 @@ function shapeSummarizationConfig(
           leavesAgentClient,
           isWithheld: needsOwnKey,
         }));
+  /** A custom endpoint's name alone doesn't say whether its client reads baseURL. */
+  let clientOptions: string[] | undefined;
+  if (targetsAzure && selectedTarget.provider === Providers.AZURE) {
+    /** Without overrides of its own, a self-summary runs on the agent's client options. */
+    clientOptions = azureClientOptions(
+      process.env,
+      userParameters,
+      selectedTarget.clientOverrides ?? agent?.model_parameters,
+    );
+  } else if (!targetsAzure && isOpenAILikeProvider(selectedTarget.provider)) {
+    clientOptions = SUMMARY_OPTIONS;
+  } else if (selectedTarget.provider === Providers.ANTHROPIC) {
+    /** Bearer and Vertex factories hold their own credentials. */
+    const client: Record<string, unknown> | undefined =
+      selectedTarget.clientOverrides ??
+      (fallbackProvider === Providers.ANTHROPIC ? agent?.model_parameters : undefined);
+    clientOptions = client?.createClient == null ? KEY_OPTIONS : undefined;
+  } else if (selectedTarget.provider === Providers.GOOGLE) {
+    clientOptions = KEY_OPTIONS;
+  } else if (selectedTarget.provider === Providers.BEDROCK) {
+    clientOptions = getBedrockSummaryOptions(
+      process.env,
+      userParameters,
+      selectedTarget.clientOverrides ??
+        (fallbackProvider === Providers.BEDROCK ? agent?.model_parameters : undefined),
+    );
+  }
+  const invalidClientOptions =
+    clientOptions != null &&
+    !transportUnavailable &&
+    hasUnavailableSummaryOption(
+      clientOptions,
+      userParameters,
+      named,
+      false,
+      headerContext.tenantId,
+    );
   /** The endpoint whose client the summary uses, unless it has one of its own. */
   let source: string | undefined;
   if (targetsAzure) {
@@ -2537,6 +2726,7 @@ function shapeSummarizationConfig(
     config?.enabled !== false &&
     isNonEmptyString(model) &&
     !transportUnavailable &&
+    !invalidClientOptions &&
     selectedTarget.unavailable !== true &&
     !setsSummarizationAddress(selectedTarget.provider, targetsAzure, userParameters)
       ? getWithheldCredential({
@@ -2572,9 +2762,33 @@ function shapeSummarizationConfig(
   }
   const resolvedTarget: typeof selectedTarget = ownTarget ?? selectedTarget;
   const isWithheld = withheld != null && ownTarget == null;
-  const { provider, clientOverrides } = resolvedTarget;
+  const { provider } = resolvedTarget;
+  let { clientOverrides } = resolvedTarget;
+  if (provider === Providers.BEDROCK && summaryAuth && !clientOverrides) {
+    /** A ready AWS client signs as the agent. Keep its proxy handler, not its identity. */
+    const inherited: Record<string, unknown> | undefined = agent?.model_parameters;
+    const client = inherited?.client;
+    const handler =
+      isPlainObject(client) && isPlainObject(client.config)
+        ? client.config.requestHandler
+        : undefined;
+    clientOverrides = {
+      ...summaryAuth,
+      client: undefined,
+      credentials: undefined,
+      region: inherited?.region,
+      endpointHost: inherited?.endpointHost ?? process.env.BEDROCK_REVERSE_PROXY,
+      clientOptions: {
+        ...summaryAuth.clientOptions,
+        ...(handler != null && { requestHandler: handler }),
+      },
+    };
+  }
   const targetUnavailable =
-    transportUnavailable || isWithheld || selectedTarget.unavailable === true;
+    transportUnavailable ||
+    invalidClientOptions ||
+    isWithheld ||
+    selectedTarget.unavailable === true;
   const trigger =
     config?.trigger?.type && typeof config?.trigger?.value === 'number'
       ? { type: config.trigger.type, value: config.trigger.value }
@@ -2934,7 +3148,10 @@ function shapeSummarizationConfig(
       provider,
       model: selectedTarget.model ?? model,
       parameters:
-        isWithheld || selectedTarget.unavailable === true || guardedParameters == null
+        invalidClientOptions ||
+        isWithheld ||
+        selectedTarget.unavailable === true ||
+        guardedParameters == null
           ? undefined
           : toSendableParameters(guardedParameters),
       prompt: config?.prompt,
@@ -2976,7 +3193,7 @@ type CallbackClientOptions = {
 
 type RunModelCallback =
   | {
-      name: 'librechat-skill-usage';
+      name: 'librechat-skill-usage' | 'librechat-follow-replay';
       handleChatModelStart: ModelBoundChatModelCallback['handleChatModelStart'];
     }
   | ModelBoundChatModelCallback
@@ -3842,10 +4059,20 @@ function registerPluginHooks(
   hooks: HookRegistry | undefined,
   {
     agent,
+    agents,
+    names,
+    readEarlier,
+    canContinue,
     askDecisionSupported,
     ...context
   }: {
+    /** Every agent of the run, for what their tools do. */
+    agents?: ReadonlyMap<string, RunAgent>;
+    readEarlier?: PluginHookSourceOptions['readEarlier'];
+    canContinue: boolean;
+    clientToolNames?: ReadonlySet<string>;
     agent: RunAgent | undefined;
+    names?: ToolNames;
     askDecisionSupported: boolean;
     sessionId?: string;
     userId?: string;
@@ -3856,7 +4083,11 @@ function registerPluginHooks(
   if (source?.hasHooks() !== true) return hooks;
   const registry = hooks ?? new HookRegistry();
   source.register({
+    names,
     registry,
+    profiler: agents && createToolProfiler(agents),
+    readEarlier,
+    canContinue,
     askDecisionSupported,
     context: {
       ...context,
@@ -3911,15 +4142,18 @@ export async function createRun({
   sessionStart,
   sessionSendApproval,
   steering,
+  runEnd,
   activityLabel,
   activityPhase,
   eventActorCheckpointing = false,
   hitlCapable = false,
+  toolsAsk = false,
   approvalCard = false,
   pauseGap,
   resolvedToolApprovalHooks,
   skillLearning,
   toolApprovalStorage,
+  previewFollow,
   reviewedToolApprovals,
   grantExecution,
   granted = false,
@@ -3927,6 +4161,7 @@ export async function createRun({
   toolApprovalAllows,
   toolInputValidationErrors,
   sessionStartSource,
+  checkpointNamespace,
   loadSdkRuntime,
   sdkModelHost,
   sdkFiles,
@@ -4082,6 +4317,8 @@ export async function createRun({
      */
     preemption?: StreamPreemption & Partial<Pick<SteerPreemption, 'disable'>>;
   };
+  /** Decides whether the run may end once its model has answered, within `hookMs`. */
+  runEnd?: { hook: TerminalSteerHook; hookMs: number };
   /**
    * Run-scoped tool-batch summary hook (PostToolBatch). Like steering, it
    * registers independently of the approval policy and needs no checkpointer;
@@ -4100,6 +4337,8 @@ export async function createRun({
    * blocks `ask` decisions rather than pausing a run with no resume surface.
    */
   hitlCapable?: boolean;
+  /** A tool of this run may ask the person something (`mayToolsAsk`). Only with `hitlCapable`. */
+  toolsAsk?: boolean;
   /**
    * Whether a person follows this run and sees its approval cards (`showsApprovalCard`).
    * Builder write tools that ask are offered only then, and only with `hitlCapable`.
@@ -4122,6 +4361,7 @@ export async function createRun({
   /** Skill learning gate for this request (`resolveSkillLearningRun`); absent when disabled. */
   skillLearning?: SkillLearningRun;
   toolApprovalStorage?: ToolApprovalGrantStorage;
+  previewFollow?: Parameters<typeof createAutomationReview>[3];
   reviewedToolApprovals?: ReviewedToolApprovals;
   grantExecution?: RunGrantExecution<RunGrantIdentity>;
   /**
@@ -4132,6 +4372,8 @@ export async function createRun({
   recordGrantDenial?: (error: RunGrantPolicyError) => Promise<boolean>;
   /** Plugin-hook SessionStart lifecycle source: 'startup' (default) or 'resume' on HITL-rebuild paths. */
   sessionStartSource?: string;
+  /** Where the checkpoints of a run that goes on after a pause are kept. */
+  checkpointNamespace?: string;
   /** Request-scoped tool input failures consumed by the completion handler. */
   toolInputValidationErrors?: Map<string, ToolInputValidationError>;
   loadSdkRuntime?: SdkAgentRuntimeLoader;
@@ -4149,6 +4391,14 @@ export async function createRun({
   'tokenCounter' | 'customHandlers' | 'indexTokenCountMap' | 'initialSessions'
 >): Promise<Run<IState>> {
   if (sessionSpend) hitlCapable = false;
+  const threadId = conversationId ?? requestBody?.conversationId;
+  const readEarlier =
+    sessionStartSource === 'resume' && threadId != null
+      ? async () => {
+          const saver = await getAgentCheckpointer(appConfig?.endpoints?.agents?.checkpointer);
+          return saver ? readCheckpointMessages(saver, threadId, checkpointNamespace) : [];
+        }
+      : undefined;
   agents = agents.map((agent) => ({
     ...agent,
     subagents: resolveSubagents(agent.subagents, appConfig?.endpoints?.agents?.capabilities),
@@ -4247,6 +4497,9 @@ export async function createRun({
       agentRequestsAskUserQuestion(agent);
     const hooks = registerPluginHooks(undefined, {
       agent,
+      readEarlier,
+      /** The remote agent gets one message and has said all it has to say. */
+      canContinue: false,
       sessionStartSource,
       userId: user?.id,
       askDecisionSupported: false,
@@ -4391,10 +4644,25 @@ export async function createRun({
     allows: toolApprovalAllows,
   });
   removeRunTools([...codeFileAgents.values()], runApproval.removed);
+  const proposals = runApproval.asks.includes(SUBSCRIBE)
+    ? new Map<string, Record<string, unknown>>()
+    : undefined;
+  const followReplay =
+    reviewedToolApprovals &&
+    new Map(
+      reviewedToolApprovals.decisions.map(({ tool_call_id: id }) => [
+        id,
+        reviewedToolApprovals.bindings?.[id],
+      ]),
+    );
   const automationReview = createAutomationReview(
     runApproval.asks,
     (id) => codeFileAgents.get(id ?? agents[0].id),
     appConfig?.endpoints?.[EModelEndpoint.agents],
+    previewFollow,
+    conversationId ?? requestBody?.conversationId,
+    followReplay,
+    proposals,
   );
 
   const preparedCodeFileAgents = new WeakSet(codeFileAgents.values());
@@ -4564,6 +4832,19 @@ export async function createRun({
           },
         }
       : shapedSummarization;
+
+    // Direct graph tools do not emit PostToolBatch. Once the model starts another
+    // turn its calls are new proposals, even if the previous batch was all direct.
+    // Team identity includes model callbacks, so the set must match before and after a pause.
+    if (proposals) {
+      const completed: RunModelCallback = {
+        name: 'librechat-follow-replay',
+        handleChatModelStart(_model, _messages, _id, _parent, _extra, _tags, metadata) {
+          if (metadata?.summarization !== true) followReplay?.clear();
+        },
+      };
+      agentCallbacks = [...(agentCallbacks ?? []), completed];
+    }
 
     // Isolated children receive their own skill instructions. Graph construction alone
     // does not mean a member ran, so count them on its first non-summary model call.
@@ -5164,6 +5445,7 @@ export async function createRun({
    *  agent, including explicit and graph subagents. Lazy subagents report
    *  theirs through `registerResolvedMCPToolAliases` below. */
   const mcpToolAliases = collectRunMCPToolAliases(agents);
+  const names = createToolNames(mcpToolAliases);
   const mcpToolAliasKeys = new Set(
     mcpToolAliases.map(({ name, aliasName }) => `${name}\u0000${aliasName}`),
   );
@@ -5216,7 +5498,10 @@ export async function createRun({
     mcpToolAliases,
     [
       { hook: agentApprovalSession.hook },
-      ...(resolvedToolApprovalHooks ?? buildToolApprovalHooks(approvalContext)),
+      ...(resolvedToolApprovalHooks ?? buildToolApprovalHooks(approvalContext)).map((entry) => ({
+        ...entry,
+        hook: withPresentName(entry.hook, names),
+      })),
       ...(attachedHook ? [{ hook: attachedHook }] : []),
       /** Last, so its `allowedDecisions` (no `edit`) is the one the fold keeps. */
       ...(skillLearning ? [{ hook: skillLearning.hook(hitlCapable === true) }] : []),
@@ -5227,12 +5512,38 @@ export async function createRun({
           const found = sessionTools.find(
             ({ entry }) => (entry.name ?? SEND_MESSAGE) === input.toolName,
           );
+          // Session writes pause separately before event tools. A rejected write has no
+          // completion hook, so consume its replay marker here for every decision.
+          if (found) followReplay?.delete(input.toolUseId);
           const reads = isSessionReadTool(input.toolName) ? sessionReadHook : undefined;
           return (found?.hook ?? reads ?? automationReview)?.(input, signal) ?? {};
         }
       : undefined,
     (input) => signInTools.covers(input),
   );
+  if (proposals) {
+    approvalWiring?.hooks.register('PreToolUse', {
+      final: true,
+      hooks: [createFollowCheck(proposals)],
+    });
+  }
+  if (followReplay?.size && proposals) {
+    // Direct calls finish before event tools are previewed in the same model turn.
+    const completed = ({ toolUseId }: { toolUseId: string }) => {
+      followReplay.delete(toolUseId);
+      return {};
+    };
+    approvalWiring?.hooks.register('PostToolUse', { hooks: [completed] });
+    approvalWiring?.hooks.register('PostToolUseFailure', { hooks: [completed] });
+    approvalWiring?.hooks.register('PostToolBatch', {
+      hooks: [
+        ({ entries }) => {
+          if (entries.some(({ toolUseId }) => followReplay.has(toolUseId))) followReplay.clear();
+          return {};
+        },
+      ],
+    });
+  }
   approvalWiring?.hooks.register('PostToolUse', { hooks: [agentApprovalSession.rememberHook] });
   if (skillLearning) {
     /** Any untrusted result, success or failure, stops later edits from applying unreviewed. */
@@ -5365,6 +5676,10 @@ export async function createRun({
     hooks = hooks ?? new HookRegistry();
     hooks.register('PostToolBatch', { hooks: [activityPhase.hook] });
   }
+  if (runEnd != null) {
+    hooks = hooks ?? new HookRegistry();
+    hooks.register('StopFinalize', { hooks: [runEnd.hook], timeout: runEnd.hookMs });
+  }
   if (steering != null && isSteeringSupported()) {
     hooks = hooks ?? new HookRegistry();
     hooks.register('PostToolBatch', { hooks: [steering.hook] });
@@ -5405,7 +5720,12 @@ export async function createRun({
    * "session", giving SessionStart its once-per-conversation scope.
    */
   hooks = registerPluginHooks(hooks, {
+    names,
+    readEarlier,
+    canContinue: !summarizeOnly,
+    clientToolNames,
     agent: agents[0],
+    agents: codeFileAgents,
     userId: user?.id,
     sessionStartSource,
     sessionId: requestBody?.conversationId,
@@ -5418,7 +5738,8 @@ export async function createRun({
   /** A remote subagent asks through its own graph, which waits only in a run that can. */
   const childrenAsk =
     hitlCapable && pauseGap == null && canA2AChildAsk(agents, askToolAdminDisabled);
-  if (hitl || asksUserQuestions || childrenAsk || eventActorCheckpointing) {
+  const inputs = hitlCapable && pauseGap == null && toolsAsk;
+  if (hitl || asksUserQuestions || childrenAsk || inputs || eventActorCheckpointing) {
     const checkpointer = await getAgentCheckpointer(
       agentsEndpointConfig?.checkpointer,
       conversationId ?? requestBody?.conversationId,
@@ -5457,6 +5778,14 @@ export async function createRun({
     };
   }
 
+  const batchHandler = runHandlers?.[GraphEvents.ON_TOOL_EXECUTE];
+  if (inputs && batchHandler) {
+    runHandlers = {
+      ...runHandlers,
+      [GraphEvents.ON_TOOL_EXECUTE]: askingToolHandler(batchHandler),
+    };
+  }
+
   if (agentUsage && !summarizeOnly && messages?.length) {
     runHandlers = {
       ...runHandlers,
@@ -5467,6 +5796,8 @@ export async function createRun({
   }
   runHandlers = reportCauses(runHandlers, toolHandler, signal, sessionSpend ? undefined : rater);
   runHandlers = redactSubagentFailures(runHandlers);
+  if (inputs) endRefusedCalls(hooks, toolHandler);
+  runHandlers = applyRulesToCode(runHandlers, hooks, hitl != null || a2aChildHost.canAsk);
   if (protection != null) {
     runHandlers = {
       ...runHandlers,
@@ -5627,9 +5958,15 @@ export async function createRun({
     // The steer-drain hook rides the same registry but independently of the approval
     // policy: a PostToolBatch-only registry keeps the SDK's eager execution fast paths
     // (it gates on result-altering hooks, not registry presence).
-    ...(hitl && { humanInTheLoop: hitl.humanInTheLoop }),
+    ...((hitl || inputs) && {
+      humanInTheLoop: {
+        ...hitl?.humanInTheLoop,
+        enabled: true,
+        ...(inputs && { maxToolInputRounds: getMaxQuestionRounds(appConfig?.mcpSettings) }),
+      },
+    }),
     /** Keeps the checkpoint of a child. Without a policy hook it asks for no approval. */
-    ...(!hitl && a2aChildHost.canAsk && { humanInTheLoop: { enabled: true } }),
+    ...(!hitl && !inputs && a2aChildHost.canAsk && { humanInTheLoop: { enabled: true } }),
     ...(hooks && { hooks }),
     // Preemption is observation-only like the boundary hooks: the poll never
     // mutates and the SDK refuses to seal unless a PreemptBoundary matcher is

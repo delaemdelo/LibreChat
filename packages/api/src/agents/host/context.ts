@@ -1,10 +1,15 @@
 import jwt from 'jsonwebtoken';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ResourceType, ToolApprovalGrantStorage } from 'librechat-data-provider';
+import type { CommandSecretName, SealAnswer, SealQuestion } from '../secrets/types';
+import type { AgentCredentialErrorCode } from '../credentials/errors';
 import type { Located, LocateQuestion } from '../events/locate';
+import type { TextPurpose } from '~/protection/private/keys';
 import type { CodeBridgeWorkerStatus } from '~/code/bridge';
 import type { AutomationCall } from '../automations/call';
 import type { MCPOAuthTokens } from '~/mcp/oauth/types';
+import type { MessageReaders } from '../hooks/source';
+import type { WorkerQuestion } from '~/code/worker';
 
 /** The generation a chat turn began, or the one it answered. */
 export interface TurnGeneration {
@@ -25,16 +30,6 @@ export interface RunKeys {
   actor: Buffer;
 }
 
-/** A worker, as the code environment that a run selected names it. */
-export interface WorkerQuestion {
-  environmentId?: string;
-  workerId: string;
-  /** Compared with the operator's address, and never called. */
-  baseUrl: string;
-  /** Asks the worker anew, for a selection that is about to be stored. */
-  bypassCache?: boolean;
-}
-
 /** A credential, and until when it may be used again without asking, in milliseconds since 1970. */
 export interface Lent {
   token: string;
@@ -48,8 +43,24 @@ export interface Lent {
 export interface RunSecrets {
   /** The person's own key for a provider. Fails as `getUserKey` does where they have none. */
   key: (question: { name: string; activeOnly?: boolean }) => Promise<string>;
+  /** The person's own key for texts of one purpose, or nothing where they have none that opens. */
+  textKey: (purpose: TextPurpose) => Promise<Buffer | undefined>;
   /** A value the person saved for a tool, or nothing. */
   value: (question: { field: string; plugin?: string }) => Promise<string | null>;
+  /** The key saved for a tool of an agent that the person may run, or nothing. */
+  agentValues: (question: {
+    agentId: string;
+    tool: string;
+  }) => Promise<Record<string, string> | null>;
+  /**
+   * The key saved for an MCP server of an agent that the person may run, or why there is none.
+   * `target` is the digest of where the run sends it, which has to be where it was saved for.
+   */
+  serverValues: (question: {
+    agentId: string;
+    server: string;
+    target: string;
+  }) => Promise<{ values: Record<string, string> } | { code: AgentCredentialErrorCode }>;
   /** The credentials of an action, which belong to its author. */
   action: (question: { agentId: string; actionId: string }) => Promise<Record<string, string>>;
   /** The person's token for an action, or nothing where they have to sign in. */
@@ -61,6 +72,12 @@ export interface RunSecrets {
   sandbox: (worker?: string) => Promise<string>;
   /** What a worker the person may use can do now, or nothing where it cannot be reached. */
   worker: (question: WorkerQuestion) => Promise<CodeBridgeWorkerStatus | null>;
+  /** The secrets of an agent for its commands. The run gets their names and what only the computer
+   *  that runs the command can open, never a value. */
+  commands: {
+    list: (agentId: string) => Promise<CommandSecretName[]>;
+    seal: (question: SealQuestion) => Promise<SealAnswer>;
+  };
   /** Signs the person in to the file search, for their own files or also those of an agent or a
    *  member of the run's project. */
   search: (entityId?: string) => Promise<string>;
@@ -162,6 +179,7 @@ interface RunContext {
   secrets?: RunSecrets;
   report?: RunViolationReport;
   grant?: RunGrant;
+  readers?: MessageReaders;
 }
 
 const runs = new AsyncLocalStorage<RunContext>();
@@ -186,11 +204,16 @@ export function getRunGrant(): RunGrant | undefined {
   return runs.getStore()?.grant;
 }
 
+/** The plugins that the web process has read messages with. Undefined where it has none. */
+export function getMessageReaders(): MessageReaders | undefined {
+  return runs.getStore()?.readers;
+}
+
 /** Runs `work`, and everything it starts, as part of the run the ticket was issued for. */
 export function withRunTicket<T>(
   ticket: string,
   work: () => T,
-  lent: Pick<RunContext, 'secrets' | 'report' | 'grant'> = {},
+  lent: Pick<RunContext, 'secrets' | 'report' | 'grant' | 'readers'> = {},
 ): T {
   return runs.run({ ticket, ...lent }, work);
 }

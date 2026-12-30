@@ -9,6 +9,7 @@
  */
 
 import type {
+  Agents,
   ResponseAccounting,
   ScheduleMCPOutcome,
   ChannelRunFailureCode,
@@ -16,7 +17,7 @@ import type {
   ToolRating,
 } from 'librechat-data-provider';
 import type { IAgentEventActorContextMeta, StoredResponseRecord } from '@librechat/data-schemas';
-import type { SummaryContentBlock } from '@librechat/agents';
+import type { ProcessedToolCall, SummaryContentBlock } from '@librechat/agents';
 import type { GoogleThoughtSignatures } from '~/endpoints/google/signatures';
 import type { SubagentBuffer } from '../aggregation';
 import type { UsageRecord } from '../meter';
@@ -551,6 +552,17 @@ export const responseCauses: unique symbol = Symbol('responseCauses');
  *  reply. Omitted by JSON serialization: no caller sees it. */
 export const responseRatings: unique symbol = Symbol('responseRatings');
 
+/** A call that reached its tool through the dispatcher tool (`call_tool`), as the model made it. */
+export type ForwardedCall = Required<Pick<ProcessedToolCall, 'args' | 'dispatched'>>;
+
+/** The forwarded calls of the run, by call: the next turn has to repeat them as the model made
+ *  them. Omitted by JSON serialization: a caller sees the calls as they were streamed. */
+export const responseForwards: unique symbol = Symbol('responseForwards');
+
+/** What tools asked during the run and what the owner answered, by call. The chat shows it under the
+ *  call. Omitted by JSON serialization: no caller sees it. */
+export const responseInputs: unique symbol = Symbol('responseInputs');
+
 /** How the run counted and shortened its context, for the next turn. Omitted by JSON serialization:
  *  no caller sees it. */
 export const responseContextMeta: unique symbol = Symbol('responseContextMeta');
@@ -563,15 +575,21 @@ export const responseSignatures: unique symbol = Symbol('responseSignatures');
  *  serialization: a caller gets its usage in the fields of the protocol. */
 export const responseUsageRecord: unique symbol = Symbol('responseUsageRecord');
 
+/** Why the provider's prompt cache starts over with this answer; the chat says so beside it. */
+export const responseCacheReset: unique symbol = Symbol('responseCacheReset');
+
 /** Open Responses API Response - All required fields per spec */
 export interface Response {
   [responseContextMeta]?: IAgentEventActorContextMeta;
   [responseSignatures]?: GoogleThoughtSignatures;
   [responseUsageRecord]?: UsageRecord;
+  [responseCacheReset]?: string[];
   [responseSummary]?: RunSummary;
   [responseSubagents]?: ReadonlyMap<string, SubagentBuffer>;
   [responseCauses]?: ReadonlyMap<string, ToolCause>;
   [responseRatings]?: ReadonlyMap<string, ToolRating>;
+  [responseForwards]?: ReadonlyMap<string, ForwardedCall>;
+  [responseInputs]?: ReadonlyMap<string, Agents.ToolInputRecord[]>;
   /** Null disables partial private reasoning for the rest of an interrupted generation. */
   [responsePrivateReasoning]?: ResponseReasoningReceipt[] | null;
   /** Nonterminal warning: do not infer completion, cancellation or permission to replay work. */

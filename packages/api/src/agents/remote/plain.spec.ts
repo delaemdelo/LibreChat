@@ -1,3 +1,4 @@
+import { Keyv } from 'keyv';
 import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
@@ -31,6 +32,7 @@ import { createRemoteAgentExecutor } from './executor';
 import { createTitleService } from '~/titles/service';
 import { createAgentRunEnvelope } from '../envelope';
 import { createRemoteAgentPorts } from './express';
+import { FlowStateManager } from '~/flow/manager';
 import { GenerationJobManager } from '~/stream';
 
 const TENANT = 'tenant-1';
@@ -276,7 +278,10 @@ beforeAll(async () => {
     streamToolEnd: collectFiles,
     summarization: () => ({}),
     getSkillMethods: () => db,
+    getKeptCalls: () => new FlowStateManager<string>(new Keyv(), { ttl: 60_000, ci: true }),
     getSkillToolDeps: () => ({
+      /* Access is faked by `findAccessibleResources`; the use check has its own table. */
+      checkSkillUse: () => ({ user: async () => null, accept: async () => true }),
       getSkillByName: db.getSkillByName,
       listSkillFiles: db.listSkillFiles,
       uploadRegistry: createCodeApiUploadRegistry(),
@@ -304,10 +309,11 @@ beforeAll(async () => {
     resolveMemoryAvailability: () => true,
     getLinkedInstructionsResolver: () => async () => undefined,
     findAccessibleResources: async () => visible,
+    findPluginSkillIds: async () => [],
     withDeploymentSkillIds: (ids: object[]) => ids,
     getTokenConfigStore: () => undefined,
     getMCPManager: () => ({}),
-    getTextKey: () => undefined,
+    getOwnerText: () => undefined,
     getUsageKey: () => undefined,
     agentLogHandler: { handle: () => undefined },
     contextualizeModelUsage: (usage: object) => usage,
@@ -402,7 +408,12 @@ function createServices(): RemoteAgentServices {
       getToolContext: () => agentToolContexts.get(primaryConfig.id)!,
     }),
     buildScopedContext: async () => new Map(),
-    openMemories: () => async () => ({ contents: [] }),
+    openMemories: () => ({
+      load: async () => undefined,
+      read: async () => ({ contents: [] }),
+      rights: async () => ({ allowed: false, reader: 'key' }),
+    }),
+    openTurnContext: async () => undefined,
     applyContext: (apply, params, deps) => apply({ ...params, req: bare }, deps),
     files: (host) => ({ ...host, req: bare }),
   };

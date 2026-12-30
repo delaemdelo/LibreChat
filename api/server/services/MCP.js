@@ -5,8 +5,8 @@ const {
   sendEvent,
   resolveMCPConnectionStatus,
   createMCPToolApprovalMetadata,
-  PENDING_STALE_MS,
   MCPOAuthHandler,
+  getMCPOAuthFlowStatus,
   isMCPDomainAllowed,
   splitMCPToolKey,
   normalizeServerName,
@@ -34,20 +34,21 @@ const {
   hasCustomUserVars,
   checkAccessWithRequestCache,
   getMissingCustomUserVars,
+  keepAgentKey,
+  createServerKeyReader,
   getServerCustomUserVars,
   requiresEphemeralUserConnection,
   requiresOAuthMachinery,
   containsGraphTokenPlaceholder,
   isOAuthServer,
-  isAbortError,
   isDirectOpenIDBearerRecoveryEnabled,
   bindScheduledMCPBearerInvocation,
   createMCPPermissionDeniedError,
   createMCPStructuredTool,
   buildMCPDomainValidationConfig,
   OpenIDReauthRequiredError,
-  MCPAuthenticationRefreshError,
-  MCPAuthenticationRejectedError,
+  isMCPToolFailure,
+  logMCPCallEnd,
   ScheduledMCPBearerError,
   createMCPOAuthCredentialsChanging,
   resolveMCPClientCapabilityProfile,
@@ -56,6 +57,7 @@ const {
   bindRunGrantInvocation,
   RunGrantPolicyError,
   withMCPConversationId,
+  withStanding,
 } = require('@librechat/api');
 const {
   Time,
@@ -73,6 +75,8 @@ const {
 } = require('~/config');
 const db = require('~/models');
 const { findToken, createToken, updateToken, deleteTokens } = db;
+const { hasCapability } = require('~/server/middleware/roles/capabilities');
+const { checkPermission, getEffectivePermissions } = require('./PermissionService');
 const { getGraphApiToken } = require('./GraphTokenService');
 const { exchangeOboToken } = require('./OboTokenService');
 const { createOboTrustChecker } = require('./OboPolicyService');
@@ -588,6 +592,7 @@ async function reconnectServer({
       signal,
       serverName,
       configServers,
+      ...keepAgentKey(serverConfig),
       oauthStart,
       oauthEnd: oauthPrompt.end,
       flowManager,
@@ -1131,7 +1136,7 @@ function createToolInstance({
       const derivedSignal = config?.signal ? AbortSignal.any([config.signal]) : undefined;
       const mcpManager = getMCPManager(userId);
 
-      const { args: _args, stepId, onProgress, ...toolCall } = config.toolCall ?? {};
+      const { args: _args, stepId, onProgress, question, ...toolCall } = config.toolCall ?? {};
       const flowId = `${serverName}:oauth_login:${config.metadata.thread_id}:${config.metadata.run_id}`;
       const oauthPrompt = createMCPReauthenticationPrompt({
         serverName,
@@ -1199,12 +1204,22 @@ function createToolInstance({
             signal: derivedSignal,
             onprogress: onProgress,
           },
+          question: withStanding(question, userId, {
+            findUser: db.findUser,
+            getAgent: db.getAgent,
+            hasCapability,
+            canUseServers: userCanUseMCPServers,
+            checkPermission,
+            getEffectivePermissions,
+          }),
+          keptCalls: flowManager,
           user: effectiveUser,
           requestBody: effectiveRequestBody,
           requestScopedConnections:
             config?.configurable?.requestScopedConnections ?? capturedRequestScopedConnections,
           customUserVars,
           findPluginAuthsByKeys: db.findPluginAuthsByKeys,
+          readServerKey: createServerKeyReader(db),
           flowManager,
           tokenMethods: {
             findToken,
@@ -1232,25 +1247,8 @@ function createToolInstance({
         }),
       );
     } catch (error) {
-      /** A user Stop aborts every in-flight call at once, and that rejection is
-       *  the cancellation working, so it must not reach error-level operational
-       *  alerts; the wrapping below still reports it to the turn. The error has
-       *  to look like an abort as well: a permission, OAuth, or upstream failure
-       *  can reject in the same tick as the Stop and must stay visible. */
-      if (
-        config?.signal?.aborted === true &&
-        (isAbortError(error) || error === config.signal.reason)
-      ) {
-        logger.debug(
-          `[MCP][${serverName}][${toolName}][User: ${userId}] Tool call cancelled by user abort`,
-        );
-        throw error;
-      } else {
-        logger.error(
-          `[MCP][${serverName}][${toolName}][User: ${userId}] Error calling MCP tool:`,
-          error,
-        );
-      }
+      const label = `[MCP][${serverName}][${toolName}][User: ${userId}]`;
+      if (logMCPCallEnd({ error, label, logger, signal: config?.signal })) throw error;
 
       // The schedule service checks the typed cause and verified job identity before
       // recording a durable tool failure; other tool errors are a cheap no-op.
@@ -1263,13 +1261,12 @@ function createToolInstance({
         serverName,
       });
 
-      /** Carries the actionable re-auth message; the substring heuristic below would misreport it as an OAuth configuration problem */
+      /** Preserve typed failures before applying the OAuth message heuristic. */
       if (
         error instanceof ScheduledMCPBearerError ||
         error instanceof RunGrantPolicyError ||
         error instanceof OpenIDReauthRequiredError ||
-        error instanceof MCPAuthenticationRefreshError ||
-        error instanceof MCPAuthenticationRejectedError
+        isMCPToolFailure(error)
       ) {
         throw error;
       }
@@ -1417,49 +1414,7 @@ async function checkOAuthFlowStatus(userId, serverName, tenantId = getTenantId()
 
   try {
     const flowState = await flowManager.getFlowState(flowId, 'mcp_oauth');
-    if (!flowState) {
-      return { hasActiveFlow: false, hasFailedFlow: false };
-    }
-
-    const flowAge = Date.now() - flowState.createdAt;
-    // Report active only while the flow is still usable (the handling/reuse window),
-    // not for the full Keyv retention TTL — otherwise the UI shows "connecting" for a
-    // flow the initiate/callback paths already reject, hiding the connect button.
-    const flowTTL = flowState.ttl || PENDING_STALE_MS;
-
-    if (flowState.status === 'FAILED' || (flowState.status === 'PENDING' && flowAge > flowTTL)) {
-      const wasCancelled = /abort|cancel/i.test(flowState.error ?? '');
-
-      if (wasCancelled) {
-        logger.debug(`[MCP Connection Status] Found cancelled OAuth flow for ${serverName}`, {
-          flowId,
-          status: flowState.status,
-          error: flowState.error,
-        });
-        return { hasActiveFlow: false, hasFailedFlow: false };
-      } else {
-        logger.debug(`[MCP Connection Status] Found failed OAuth flow for ${serverName}`, {
-          flowId,
-          status: flowState.status,
-          flowAge,
-          flowTTL,
-          timedOut: flowAge > flowTTL,
-          error: flowState.error,
-        });
-        return { hasActiveFlow: false, hasFailedFlow: true };
-      }
-    }
-
-    if (flowState.status === 'PENDING') {
-      logger.debug(`[MCP Connection Status] Found active OAuth flow for ${serverName}`, {
-        flowId,
-        flowAge,
-        flowTTL,
-      });
-      return { hasActiveFlow: true, hasFailedFlow: false };
-    }
-
-    return { hasActiveFlow: false, hasFailedFlow: false };
+    return getMCPOAuthFlowStatus(flowState, { flowId, serverName });
   } catch (error) {
     logger.error(`[MCP Connection Status] Error checking OAuth flows for ${serverName}:`, error);
     return { hasActiveFlow: false, hasFailedFlow: false };

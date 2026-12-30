@@ -32,9 +32,11 @@ import useThrottledValue from '../../react/parts/useThrottledValue';
 import { useToolProgress } from '../../react/stream/progress';
 import { describeProgress } from '../../core/parts/progress';
 import PhaseMarker, { PhaseGlyph } from './phase/Marker';
+import { useKeptFocus } from '../../react/parts/memory';
 import { mapAttachments } from '../../core/attachments';
 import { useMessagePartsHost } from '../../react/host';
 import useServerIcons from '../../react/parts/icons';
+import useToolLabels from '../../react/parts/labels';
 import StackedToolIcons from './StackedToolIcons';
 import PackageLivePhaseHeader from './phase/Live';
 import { HeaderActionSlotContext } from './slot';
@@ -157,10 +159,11 @@ function LivePhaseHeader({
   const language = useLanguage();
   const host = useMessagePartsHost();
   const { names: mcpServerNames, icons: mcpIconMap } = useServerIcons();
+  const findLabel = useToolLabels();
   const attachmentsById = useMemo(() => mapAttachments(attachments ?? []), [attachments]);
   const activity = useMemo(
-    () => getLiveActivity(parts, localize, mcpServerNames, attachmentsById, expanded),
-    [parts, localize, mcpServerNames, attachmentsById, expanded],
+    () => getLiveActivity(parts, localize, mcpServerNames, attachmentsById, expanded, findLabel),
+    [parts, localize, mcpServerNames, attachmentsById, expanded, findLabel],
   );
   /** A code card names its sandbox startup from events outside the content
    *  array. The row reads the same signal for its newest call, so the span
@@ -296,6 +299,12 @@ export interface ActivityPhaseGroupProps {
   /** The span's parts once settled, for the header's icon stack. */
   spanParts?: ReadonlyArray<StoredContentPart | undefined>;
   onExpansionChange?: (expanded: boolean) => void;
+  /** What the reader chose for this phase, or left open inside it: `undefined` for neither.
+   *  Asked when needed, since a choice made inside does not redraw the card. */
+  wanted?: () => boolean | undefined;
+  /** Names the phase and the rows inside it, to keep keyboard focus across a rebuild. */
+  focusName?: string;
+  focusRows?: () => readonly string[];
   /** The app's embedded views for the phase's attachments, drawn under its files. */
   renderAppViews?: (attachments: TAttachment[]) => ReactNode;
 }
@@ -311,6 +320,9 @@ export default function ActivityPhaseGroup({
   liveParts,
   spanParts,
   onExpansionChange,
+  wanted,
+  focusName,
+  focusRows,
   renderAppViews,
 }: ActivityPhaseGroupProps): React.JSX.Element {
   const messageSurface = useContext(MessageSurfaceContext);
@@ -330,16 +342,19 @@ export default function ActivityPhaseGroup({
     failed: failedCount,
     empty: emptyCount,
     doubtful: doubtfulCount,
+    notRun: notRunCount,
     total: toolCount,
   } = useMemo(
     () =>
       outcomeParts == null
-        ? { failed: 0, empty: 0, doubtful: 0, total: 0 }
+        ? { failed: 0, empty: 0, doubtful: 0, notRun: 0, total: 0 }
         : summarizeSpan(outcomeParts, attachmentsById),
     [outcomeParts, attachmentsById],
   );
   const emptyNote =
     emptyCount > 0 ? localize('com_ui_n_actions_empty', { 0: String(emptyCount) }) : '';
+  const notRunNote =
+    notRunCount > 0 ? localize('com_ui_n_actions_not_run', { 0: String(notRunCount) }) : '';
   const doubtLabel =
     doubtfulCount > 0 ? localize('com_ui_rating_look_label', { 0: String(doubtfulCount) }) : '';
 
@@ -371,8 +386,10 @@ export default function ActivityPhaseGroup({
    *  properties in flight: the card chrome that used to fade in alongside
    *  them (border, background, padding, divider) is gone, and with it the
    *  sideways step its inset used to impose on every folded row. */
-  const foldsIn = shouldAnimateEntrance && hasContent;
-  const [isExpanded, setIsExpanded] = useState(foldsIn);
+  const chosen = wanted?.();
+  const [mountedAs] = useState(chosen);
+  const foldsIn = shouldAnimateEntrance && hasContent && mountedAs !== false;
+  const [isExpanded, setIsExpanded] = useState(mountedAs ?? foldsIn);
   const [isSettled, setIsSettled] = useState(!foldsIn);
   const rootRef = useRef<HTMLDivElement | null>(null);
   useFoldParts(rootRef, outcomeParts);
@@ -402,6 +419,8 @@ export default function ActivityPhaseGroup({
   const cancelLayoutReconcileRef = useRef<(() => void) | null>(null);
   const previousIsExpandedRef = useRef(isExpanded);
   const userOverrideRef = useRef(false);
+  const wantedRef = useRef(wanted);
+  wantedRef.current = wanted;
   const { style: expandStyle, ref: expandRef } = useExpandCollapse(isExpanded);
   /** A phase label can resolve while an approval card inside it is still
    *  pending (see ApprovalContext), and ToolApproval owns unsent local
@@ -426,13 +445,23 @@ export default function ActivityPhaseGroup({
         return;
       }
       setIsSettled(true);
-      setIsExpanded(false);
+      if (wantedRef.current?.() !== true) {
+        setIsExpanded(false);
+      }
     });
     return () => {
       cancelEntranceRef.current?.();
       cancelEntranceRef.current = null;
     };
   }, [foldsIn]);
+
+  /** A row the reader had opened is folded into this card: the card opens to keep it in sight. */
+  useEffect(() => {
+    if (chosen === true && !userOverrideRef.current) {
+      mountBody();
+      setIsExpanded(true);
+    }
+  }, [chosen, mountBody]);
 
   useEffect(() => {
     const wasExpanded = previousIsExpandedRef.current;
@@ -527,6 +556,7 @@ export default function ActivityPhaseGroup({
         {renderAppViews?.(attachments)}
       </>
     ) : null;
+  const setRoot = useKeptFocus(focusName, rootRef, focusRows);
   if (!label && !isLive) {
     return (
       <>
@@ -549,7 +579,7 @@ export default function ActivityPhaseGroup({
      *  forced every folded row 13px sideways as the box materialized. */
     <div
       className="mt-1 mb-2 w-full"
-      ref={rootRef}
+      ref={setRoot}
       data-testid="activity-phase-card"
       data-fold-root=""
     >
@@ -604,7 +634,9 @@ export default function ActivityPhaseGroup({
              *  the previous line, and `sr-only` text still counts toward a
              *  button's computed name. */
             aria-label={
-              showLiveHeader ? undefined : [label, emptyNote, doubtLabel].filter(Boolean).join(', ')
+              showLiveHeader
+                ? undefined
+                : [label, emptyNote, notRunNote, doubtLabel].filter(Boolean).join(', ')
             }
             /** Unresolved ids are skipped, so one list covers a row with no
              *  multiplier, no outcome note and no doubt as well as a row with all. */
@@ -638,6 +670,7 @@ export default function ActivityPhaseGroup({
                 </RailGlyph>
                 <PhaseLabel text={label} animate={smoothStreaming} />
                 {emptyNote && <QuietNote>{emptyNote}</QuietNote>}
+                {notRunNote && <QuietNote>{notRunNote}</QuietNote>}
               </>
             )}
             {doubtfulCount > 0 && <DoubtCount id={doubtId} count={doubtfulCount} />}

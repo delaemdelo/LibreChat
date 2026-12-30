@@ -42,7 +42,7 @@ export interface AutomationItem {
   /** No run is left. Only a new time turns it on again, so nothing offers to do that alone. */
   finished?: boolean;
   attention?: AttentionState;
-  /** What a narrow row says under the name instead of a badge, which would squeeze the name out. */
+  /** What the list says under the name instead of a badge, which would squeeze the name out. */
   note?: string;
   /** The server a schedule's run missed or waits for; see `useMissingServers`. */
   missing?: MissingServer;
@@ -201,7 +201,10 @@ export function eventItem(
       ? grantLabels[grantState as keyof typeof grantLabels]
       : undefined;
   let attention: AttentionState | undefined;
-  if (subscription.suspended != null) {
+  if (subscription.connectionRemoved) {
+    const label = localize('com_ui_events_connection_gone');
+    attention = { tone: 'warning', label, detail: label };
+  } else if (subscription.suspended != null) {
     const count = subscription.suspended.failures;
     attention = {
       tone: 'error',
@@ -242,12 +245,18 @@ export function eventItem(
     provider: connection?.provider,
     when:
       connection != null ? connectionText(connection) : localize('com_ui_events_connection_gone'),
-    enabled: subscription.enabled && subscription.suspended == null,
+    enabled:
+      !subscription.connectionRemoved && subscription.enabled && subscription.suspended == null,
     note: access,
     attention,
     codeWorkspaces: connection?.shape?.codeWorkspaces === true,
     subscription,
   };
+}
+
+/** Whether the line under the name asks for something, and is not only telling how it stands. */
+export function noteWarns({ note, attention, missing }: AutomationItem): boolean {
+  return note != null && attention != null && missing?.back !== true;
 }
 
 export function groupItems(items: readonly AutomationItem[]): GroupedAutomations {

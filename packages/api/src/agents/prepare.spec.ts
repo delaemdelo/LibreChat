@@ -33,6 +33,7 @@ function setup({
       getUserById: step('skill states', null),
       canCreateSkill: step('skill create', false),
       findAccessibleResources: step('skills', []),
+      findPluginSkillIds: step('plugin skills', []),
       withDeploymentSkillIds: (ids) => ids,
     },
     loadTools: jest.fn(),
@@ -58,7 +59,7 @@ function setup({
     signal: new AbortController().signal,
     requestFiles: [],
     agentChain: true,
-    backgroundTools: true,
+    backgroundEndsWithRun: false,
     ...overrides,
   };
   return { run, host, calls };
@@ -82,6 +83,7 @@ describe('prepareAgentRun', () => {
     expect([...calls].sort()).toEqual([
       'admit',
       'memory',
+      'plugin skills',
       'role',
       'skill create',
       'skills',
@@ -90,7 +92,7 @@ describe('prepareAgentRun', () => {
 
     release();
     await prepared;
-    expect(calls.slice(6)).toEqual(['settle', 'agent', 'tool context', 'handoffs']);
+    expect(calls.slice(7)).toEqual(['settle', 'agent', 'tool context', 'handoffs']);
   });
 
   it('gives code and file search only to a role that has them', async () => {
@@ -107,14 +109,18 @@ describe('prepareAgentRun', () => {
   });
 
   it.each([
-    { entry: 'web chat', agentChain: true, backgroundTools: true, agent_ids: ['chained'] },
-    { entry: 'an API', agentChain: false, backgroundTools: false, agent_ids: undefined },
+    { entry: 'web chat', agentChain: true, backgroundEndsWithRun: false, agent_ids: ['chained'] },
+    { entry: 'an API', agentChain: false, backgroundEndsWithRun: true, agent_ids: undefined },
   ])(
     'sets up the main agent and its handoffs alike for $entry',
-    async ({ agentChain, backgroundTools, agent_ids }) => {
-      const { run, host } = setup({ agentChain, backgroundTools });
+    async ({ agentChain, backgroundEndsWithRun, agent_ids }) => {
+      const { run, host } = setup({ agentChain, backgroundEndsWithRun });
       await prepareAgentRun(run, host);
-      const alike = { backgroundToolsAvailable: backgroundTools, memoryAvailable: true };
+      const alike = {
+        backgroundToolsAvailable: true,
+        backgroundEndsWithRun,
+        memoryAvailable: true,
+      };
       expect(host.initializeAgent).toHaveBeenCalledWith(expect.objectContaining(alike));
       expect(host.discoverConnectedAgents).toHaveBeenCalledWith(
         expect.objectContaining({ ...alike, agent_ids }),
@@ -159,6 +165,7 @@ describe('createToolLoader and initializeAgent action propagation', () => {
       actions: [attachedRef],
       model: 'gpt-4o',
       tool_options: undefined,
+      secret_tools: ['mcp_files'],
       tool_resources: undefined,
       codeExecutionContext: {} as never,
     });
@@ -168,6 +175,7 @@ describe('createToolLoader and initializeAgent action propagation', () => {
         id: 'agent-1',
         actions: [attachedRef],
         tools: [attachedTool],
+        secret_tools: ['mcp_files'],
       }),
     ]);
     expect(result?.toolDefinitions).toEqual([{ name: 'act-attached' }]);

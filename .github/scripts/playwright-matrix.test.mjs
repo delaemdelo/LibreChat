@@ -36,20 +36,31 @@ function assertPartition(matrix, store, suite, count) {
 }
 
 const REPOSITORY = 'LibreChat-AI/LibreChat';
-const event = (event_name, ref, payload = {}) => ({
+const event = (event_name, ref, payload = {}, sha = 'a'.repeat(40)) => ({
+  workflow: workflow.name,
   event_name,
   ref,
+  sha,
   repository: REPOSITORY,
   event: payload,
 });
-const pushToDev = event('push', 'refs/heads/dev');
-const nightly = event('schedule', 'refs/heads/main');
-const manual = event('workflow_dispatch', 'refs/heads/dev');
+const pushToDev = event('push', 'refs/heads/dev', {}, '1'.repeat(40));
+const nightly = event('schedule', 'refs/heads/main', {}, '3'.repeat(40));
+const manual = event('workflow_dispatch', 'refs/heads/dev', {}, '4'.repeat(40));
 const pullRequest = (action, association = 'MEMBER', head = REPOSITORY) =>
-  event('pull_request', 'refs/pull/1/merge', {
-    action,
-    pull_request: { author_association: association, head: { repo: { full_name: head } } },
-  });
+  event(
+    'pull_request',
+    'refs/pull/1/merge',
+    {
+      action,
+      pull_request: {
+        number: 1,
+        author_association: association,
+        head: { repo: { full_name: head } },
+      },
+    },
+    '5'.repeat(40),
+  );
 
 /** What the workflow's own expressions resolve to for one event, before any job has run. */
 function resolve(github, { inputs = {}, coverage = {}, vars = {} } = {}) {
@@ -108,17 +119,17 @@ function gateFails(results, event = 'push') {
   });
 }
 
-test('the pull request profile splits memory and redis transport across 54 workers=1 lanes', () => {
+test('the pull request profile splits memory and redis transport across 40 workers=1 lanes', () => {
   assert.equal(defaults.length, 3);
-  assert.equal(prMatrix.include.length, 54);
-  assertPartition(prMatrix, 'memory', 'full', 48);
-  assertPartition(prMatrix, 'redis', 'transport', 6);
+  assert.equal(prMatrix.include.length, 40);
+  assertPartition(prMatrix, 'memory', 'full', 36);
+  assertPartition(prMatrix, 'redis', 'transport', 4);
 });
 
 test('nightly and default manual runs retain full-suite coverage on both stores', () => {
   assert.equal(workflow.on.workflow_dispatch.inputs.coverage.default, 'full');
-  assert.equal(fullNight.include.length, 58);
-  assertPartition(fullNight, 'memory', 'full', 48);
+  assert.equal(fullNight.include.length, 46);
+  assertPartition(fullNight, 'memory', 'full', 36);
   assertPartition(fullNight, 'redis', 'full', 10);
 });
 
@@ -294,7 +305,7 @@ test('every lane plans its shard statically and runs with workers=1', () => {
     assert.doesNotMatch(entry.uses, /^actions\/cache@/, `${entry.name} must split restore/save`);
     if (entry.uses.startsWith('actions/cache/save@')) {
       assert.match(entry.if, /github\.event_name == 'push'/, entry.name);
-      assert.match(entry.if, /matrix\.artifact == 'memory-1-of-48'/, entry.name);
+      assert.match(entry.if, /matrix\.artifact == 'memory-1-of-36'/, entry.name);
     }
   }
 });
@@ -315,7 +326,7 @@ function resolveTimings(
   {
     artifacts = [],
     recorded = '{"files":{"a.spec.ts":2}}',
-    lane = 'memory-3-of-48',
+    lane = 'memory-3-of-36',
     fail = '',
     failures = 99,
   } = {},
@@ -419,7 +430,7 @@ test('every lane of every matrix reports its plan under its own output name', ()
   const lanes = [
     ...new Set(defaults.flatMap((matrix) => matrix.include.map((lane) => lane.artifact))),
   ];
-  assert.equal(lanes.length, 64);
+  assert.equal(lanes.length, 50);
   assert.deepEqual(
     shards.outputs,
     Object.fromEntries(
@@ -441,7 +452,7 @@ test('shards resolve the newest dev timings created ten minutes before their run
   ];
   const recorded = JSON.stringify({ files: { 'a.spec.ts': 2, 'gone.spec.ts': 'slow' } }, null, 2);
   const planned = '{"files":{"a.spec.ts":2}}\n';
-  const plans = ['memory-3-of-48', 'redis-transport-2-of-6'].map((lane) => {
+  const plans = ['memory-3-of-36', 'redis-transport-2-of-4'].map((lane) => {
     const resolved = resolveTimings(t, { artifacts, recorded, lane });
     assert.equal(resolved.status, 0, resolved.log);
     assert.equal(resolved.fetched, 'repos/fixture/repo/actions/artifacts/2/zip\n');
@@ -494,7 +505,7 @@ test('missing or malformed recorded timings put every shard on the committed fil
     assert.equal(resolved.outputs.file, 'e2e/timings.mock.json');
     assert.equal(resolved.planned, COMMITTED);
     assert.equal(
-      resolved.outputs.memory_3_of_48,
+      resolved.outputs.memory_3_of_36,
       `${sha(COMMITTED)} the committed e2e/timings.mock.json`,
     );
   }
@@ -526,14 +537,14 @@ function agreement(plans) {
 }
 
 test('the gate fails a run whose shards planned from different timings', () => {
-  const same = { memory_1_of_48: 'abc artifact 2', memory_2_of_48: 'abc artifact 2' };
+  const same = { memory_1_of_36: 'abc artifact 2', memory_2_of_36: 'abc artifact 2' };
   assert.equal(agreement(same).status, 0);
   /** Two artifacts with the same content plan the same partition. */
-  assert.equal(agreement({ ...same, memory_3_of_48: 'abc artifact 9' }).status, 0);
+  assert.equal(agreement({ ...same, memory_3_of_36: 'abc artifact 9' }).status, 0);
   assert.equal(agreement({}).status, 0);
-  const split = agreement({ ...same, memory_3_of_48: 'def the committed e2e/timings.mock.json' });
+  const split = agreement({ ...same, memory_3_of_36: 'def the committed e2e/timings.mock.json' });
   assert.equal(split.status, 1);
-  assert.match(split.stdout, /memory_3_of_48: def/);
+  assert.match(split.stdout, /memory_3_of_36: def/);
   assert.match(split.stdout + split.stderr, /re-run all jobs/);
 });
 
@@ -608,7 +619,10 @@ test('no lane waits for a codegraph decision', () => {
 
 test('a push to dev runs every lane on the pull request matrix with nothing narrowed', () => {
   assert.deepEqual(workflow.on.push.branches, ['dev']);
-  assert.deepEqual(workflow.on.push.paths, workflow.on.pull_request.paths);
+  /** A pull request that no lane reads starts no run; a push to dev has no such list. */
+  const { paths } = workflow.on.push;
+  assert.deepEqual(workflow.on.pull_request.paths.slice(0, paths.length), paths);
+  assert.ok(workflow.on.pull_request.paths.slice(paths.length).every((path) => path[0] === '!'));
   const { jobs, matrix } = resolve(pushToDev);
   assert.deepEqual(jobs, { ...everyLane, window: true });
   assert.deepEqual(matrix, prMatrix);
@@ -953,6 +967,108 @@ test('a draft runs no lane and no gate until it is marked ready', () => {
   const ready = withDraft('ready_for_review', false);
   assert.deepEqual(ready.jobs, everyLane);
   assert.deepEqual(ready.matrix, prMatrix);
+});
+
+test('a run that skips everything never cancels a real one, whichever starts last', () => {
+  const start = (action, draft) => {
+    const github = pullRequest(action);
+    github.event.pull_request.draft = draft;
+    return resolve(github);
+  };
+  /** The runs still going after these started in this order, as `cancel-in-progress` decides. */
+  const surviving = (runs) =>
+    runs.filter(
+      ({ group }, index) =>
+        !runs.slice(index + 1).some((later) => later.group === group && later.cancels),
+    );
+  const ready = start('ready_for_review', false);
+  /** A push delivered after the "ready for review" that followed it still says draft. */
+  const late = start('synchronize', true);
+  assert.equal(late.jobs.shards, false);
+  assert.ok(surviving([ready, late]).includes(ready));
+  assert.ok(surviving([late, ready]).includes(ready));
+  /** A real run keeps replacing the older one of its pull request, and a draft's the draft's. */
+  const pushed = start('synchronize', false);
+  assert.deepEqual(surviving([ready, pushed]), [pushed]);
+  assert.deepEqual(surviving([late, start('synchronize', true)]).length, 1);
+});
+
+/** GitHub's path filter for one changed file: the last pattern that matches it decides. */
+function starts(file, patterns = workflow.on.pull_request.paths) {
+  const matches = (pattern) =>
+    new RegExp(
+      `^${pattern
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(
+          /\*\*\/|\*\*|\*/g,
+          (star) => ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*' })[star],
+        )}$`,
+    ).test(file);
+  const last = patterns.findLast((pattern) => matches(pattern.replace(/^!/, '')));
+  return last !== undefined && last[0] !== '!';
+}
+
+test('only files that no browser lane reads leave the suite out, and never on dev', () => {
+  const unneeded = [
+    'api/server/index.spec.js',
+    'packages/api/src/user/erasure.spec.ts',
+    'packages/data-schemas/src/methods/token.spec.ts',
+    'e2e/golden/recordings/schedules/due-approved.json',
+    'e2e/discord/cluster.cjs',
+    'config/jest.setup.mongo.cjs',
+    'scripts/readme/lib.mjs',
+    'scripts/documents-release.test.mts',
+    '.github/readme-i18n.json',
+    '.github/scripts/target-rules.mjs',
+  ];
+  for (const file of unneeded) {
+    assert.equal(starts(file), false, file);
+    assert.equal(starts(file, workflow.on.push.paths), true, `${file} on dev`);
+  }
+  for (const file of [
+    'api/server/index.js',
+    'packages/api/src/user/erasure.ts',
+    'packages/chat/src/components/errors/registry.spec.ts',
+    'client/src/__tests__/hosts.test.tsx',
+    'client/src/locales/de/translation.json',
+    'config/jest.workers.cjs',
+    'e2e/setup/start-server.js',
+    'e2e/specs/mock/mcp-apps.spec.ts',
+    'scripts/static-checks.mts',
+    '.github/scripts/merge-gate.mjs',
+    '.github/workflows/playwright-mock.yml',
+    'package-lock.json',
+    'some-new-folder/file.ts',
+  ]) {
+    assert.equal(starts(file), true, file);
+  }
+});
+
+test('no file of the browser suite names one that leaves the suite out', () => {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const files = spawnSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' }).stdout.split('\n');
+  const { paths } = workflow.on.push;
+  const listed = new Set(files.filter((file) => file && starts(file, paths) && !starts(file)));
+  assert.ok(listed.size > 1000, `${listed.size} files`);
+  /** A folder counts too: a spec may read all of it. */
+  const folders = ['e2e/golden', 'e2e/discord', 'scripts/readme', 'config/__tests__'];
+  const readers = files.filter(
+    (file) =>
+      /^(e2e|scripts|client)\/.*\.([cm]?[jt]s|json)$/.test(file) &&
+      !file.startsWith('client/src/') &&
+      !listed.has(file),
+  );
+  readers.push('.github/workflows/playwright-mock.yml');
+  const named = readers.flatMap((reader) => {
+    /** Without the lines of a comment, which may name a unit test. */
+    const text = readFileSync(join(root, reader), 'utf8').replace(/^\s*(?:\*|\/\/|#).*$/gm, '');
+    return [...text.matchAll(/['"`\s]((?:\.{0,2}\/)*[\w@.-]+(?:\/[\w@.-]+)+)(?=['"`\s])/g)]
+      .flatMap(([, path]) => [path, join(dirname(reader), path).replaceAll('\\', '/')])
+      .map((path) => path.replace(/^(\.{1,2}\/)+/, ''))
+      .filter((path) => listed.has(path) || folders.includes(path.replace(/\/$/, '')))
+      .map((path) => `${reader}: ${path}`);
+  });
+  assert.deepEqual([...new Set(named)], []);
 });
 
 test('pull request, nightly and manual runs resolve as they did without the push trigger', () => {

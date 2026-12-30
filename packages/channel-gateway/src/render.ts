@@ -1044,6 +1044,8 @@ const PERSONAL_FAILURES: ReadonlySet<ChannelRunFailureCode> = new Set([
   'tool_denied',
   'access_denied',
   'background_sign_in_required',
+  'plugin_refused',
+  'plugin_check_failed',
 ]);
 /** Reasons the sender can put right in the conversation itself. */
 const FIXABLE_FAILURES: ReadonlySet<ChannelRunFailureCode> = new Set([
@@ -1069,6 +1071,7 @@ const FAILURE_CODE_MESSAGES: Record<ChannelRunFailureCode, string> = {
   content_blocked: 'The content filter blocked this request. Change the message and ask again.',
   step_limit: 'The agent reached its step limit before it finished. Ask for something smaller.',
   timed_out: 'The agent took too long and was stopped. Try again.',
+  not_started_in_time: `${notStarted} The agent was not available in time. Try again later.`,
   tool_sign_in: 'A tool of this agent needs your sign-in. Open LibreChat, sign in, then ask again.',
   tool_missing:
     'A tool server of this agent is not set up any more. The owner or an editor of the agent has to remove or replace it.',
@@ -1097,6 +1100,8 @@ const FAILURE_CODE_MESSAGES: Record<ChannelRunFailureCode, string> = {
   content_policy_violation: `${notStarted} The moderation check refused it.`,
   TWO_FACTOR_ENROLLMENT_REQUIRED: `${notStarted} Set up two-factor authentication in LibreChat, and ask again.`,
   background_sign_in_required: `${notStarted} It needs your sign-in to act as you. Sign in, then send your message again.`,
+  plugin_refused: `${notStarted} A plugin did not let this message through.`,
+  plugin_check_failed: `${notStarted} A plugin could not check this message. Try again later, or ask your administrator.`,
   start_refused: `${notStarted} Open LibreChat to check your account, or ask your administrator.`,
 };
 
@@ -1136,7 +1141,9 @@ function failureText(run: ChannelRunView, appTitle: string): string {
     const failed = run.snapshot?.responseId ? unknownFailure : notStarted;
     return `${failed} The reason is only for you, so I send it privately.`;
   }
-  const text = named(FAILURE_CODE_MESSAGES[code], appTitle);
+  const text = run.snapshot?.failureReason
+    ? `${notStarted} ${run.snapshot.failureReason}`
+    : named(FAILURE_CODE_MESSAGES[code], appTitle);
   return TRACED_FAILURES.has(code) ? text + trace : text;
 }
 
@@ -1164,6 +1171,13 @@ export function privateReason(
   const completed = snapshot.status === 'completed' ? snapshot.toolsLeftOut : undefined;
   const code = failed ? snapshot.failureCode : completed;
   if (!code || !PERSONAL_FAILURES.has(code)) return undefined;
+  if (failed && snapshot.failureReason) {
+    const text = `${notStarted} ${snapshot.failureReason}`;
+    return {
+      text: escapeSlackText(text),
+      blocks: [{ type: 'section', text: { type: 'plain_text', text } }],
+    };
+  }
   const sentence = failed ? FAILURE_CODE_MESSAGES[code] : LEFT_OUT_NOTICES[code];
   if (!sentence) return undefined;
   const text = named(sentence, appTitle);

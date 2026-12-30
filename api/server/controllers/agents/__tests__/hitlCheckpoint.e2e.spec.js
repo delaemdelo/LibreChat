@@ -8,6 +8,7 @@
  * supertest. The fixture supplies request config and stubs unrelated middleware, client
  * initialization, message persistence adapters, request cleanup, and the concurrency gate.
  */
+const { once } = require('node:events');
 const { randomUUID } = require('node:crypto');
 const express = require('express');
 const request = require('supertest');
@@ -26,6 +27,7 @@ jest.mock(
     ...jest.requireActual('../../../../../packages/chat/src/core/transport/sse'),
     ...jest.requireActual('../../../../../packages/chat/src/core/transport/frames'),
     ...jest.requireActual('../../../../../packages/chat/src/core/protocol'),
+    ...jest.requireActual('../../../../../packages/chat/src/core/resumable/start'),
   }),
   { virtual: true },
 );
@@ -186,6 +188,7 @@ const {
 const {
   createChatResumeContext,
   createFixedApprovalResolver,
+  createOwnerTextFactory,
   createFixedDrainRecorder,
   createSchedulesService,
   createSchedulesHandlers,
@@ -271,6 +274,21 @@ const runConfig = (conversationId, checkpointNamespace = '') => ({
   streamMode: 'values',
   version: 'v2',
 });
+
+/** The servers of the current test. */
+const servers = [];
+
+/**
+ * One server per test, on 127.0.0.1. Given an app, supertest opens a port on all addresses for
+ * each request, and macOS may pick one that another program holds on 127.0.0.1. That program
+ * then answers the request.
+ */
+async function serve(app) {
+  const server = app.listen(0, '127.0.0.1');
+  servers.push(server);
+  await once(server, 'listening');
+  return server;
+}
 
 /** Poll until `predicate` returns true (the resume continuation is fire-and-forget). */
 async function waitFor(predicate, { timeoutMs = 10_000, intervalMs = 50 } = {}) {
@@ -368,6 +386,13 @@ afterAll(async () => {
 beforeEach(() => {
   toolExecutions = 0;
   jest.clearAllMocks();
+});
+
+afterEach(() => {
+  for (const server of servers.splice(0)) {
+    server.close();
+    server.closeAllConnections();
+  }
 });
 
 describe('HITL checkpoint lifecycle (full wiring)', () => {
@@ -499,8 +524,9 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       next();
     });
     app.use('/api/agents/chat', chatRouter);
+    const server = await serve(app);
     const approve = () =>
-      request(app)
+      request(server)
         .post('/api/agents/chat/resume')
         .send({
           conversationId,
@@ -571,8 +597,10 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
     expect(JSON.stringify(done.mock.calls[0][0])).toContain(TOOL_RESULT);
 
     // Terminal state: the checkpoint was pruned by the REAL finalize path.
-    await waitFor(async () => (await checkpointCounts(conversationId)).checkpoints === 0);
-    expect(await checkpointCounts(conversationId)).toEqual({ checkpoints: 0, writes: 0 });
+    await waitFor(async () => {
+      const { checkpoints, writes } = await checkpointCounts(conversationId);
+      return checkpoints + writes === 0;
+    });
   });
 
   test.each([
@@ -753,7 +781,6 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       await GenerationJobManager.markProviderExecutionDrained(streamId, createdAt, first),
     ).toBe(true);
 
-    const getKey = () => process.env.CREDS_KEY;
     const foreign = { userId: '507f1f77bcf86cd799439012', tenantId };
     const otherTenant = { ...owner, tenantId: 'other-tenant' };
     const privateText = 'Private replay text.';
@@ -874,7 +901,7 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       createChatResumeContext({
         jobs,
         resolveFixed: createFixedApprovalResolver({
-          getKey,
+          getOwnerText: createOwnerTextFactory('schedules', mockMethods),
           canAccess,
           registry: mockMethods,
           jobs,
@@ -889,7 +916,8 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
     app.use('/api/agents/chat', router);
     app.use('/api/agents', agentsRouter);
     app.use('/api/schedules', schedulesRouter);
-    const history = await request(app)
+    const server = await serve(app);
+    const history = await request(server)
       .get('/api/schedules/runs')
       .set('Authorization', 'Bearer owner');
     expect(history.status).toBe(200);
@@ -901,12 +929,12 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       }),
     ]);
     const issue = (auth = 'owner', id = history.body.runs[0].id) =>
-      request(app).get(`/api/schedules/runs/${id}/pause`).set('Authorization', `Bearer ${auth}`);
+      request(server).get(`/api/schedules/runs/${id}/pause`).set('Authorization', `Bearer ${auth}`);
     const stopPath = `/api/schedules/runs/${history.body.runs[0].id}/stop`;
     const issueStop = (auth = 'owner') =>
-      request(app).get(stopPath).set('Authorization', `Bearer ${auth}`);
+      request(server).get(stopPath).set('Authorization', `Bearer ${auth}`);
     const stop = (reference, auth = 'owner', data = { conversationId }) =>
-      request(app)
+      request(server)
         .post(stopPath)
         .set('Authorization', `Bearer ${auth}`)
         .set(FIXED_STOP_HEADER, reference)
@@ -934,7 +962,7 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
     });
     const { approvalRef: token, streamRef: streamToken } = issued.body;
     expect(token).not.toBe(streamToken);
-    const abort = await request(app)
+    const abort = await request(server)
       .post('/api/agents/chat/abort')
       .set('Authorization', 'Bearer owner')
       .set(FIXED_STREAM_HEADER, streamToken)
@@ -973,7 +1001,7 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       await stop(token),
       await stop(stopRef, 'owner', { conversationId, streamId }),
       await stop(stopRef, 'owner', { conversationId: streamId }),
-      await request(app)
+      await request(server)
         .post('/api/agents/chat/abort')
         .set('Authorization', 'Bearer owner')
         .set(FIXED_STOP_HEADER, stopRef)
@@ -1081,7 +1109,7 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       decisions: [{ tool_call_id: 'tc_fixed', decision: 'approve' }],
     };
     const post = (data = body, auth = 'owner', reference = token) =>
-      request(app)
+      request(server)
         .post('/api/agents/chat/resume')
         .set('Authorization', `Bearer ${auth}`)
         .set(FIXED_APPROVAL_HEADER, reference)
@@ -1090,7 +1118,7 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       await post({ ...body, generationCreatedAt: createdAt - 1 }),
       await post(body, 'owner', streamToken),
       await post(body, 'owner', stopRef),
-      await request(app)
+      await request(server)
         .post('/api/agents/chat/resume')
         .set('Authorization', 'Bearer owner')
         .set(FIXED_STREAM_HEADER, streamToken)
@@ -1106,7 +1134,7 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       expect(denied.body).toEqual({ code: 'FIXED_RESUME_TARGET_CHANGED' });
     }
     expect(initialize).not.toHaveBeenCalled();
-    const raw = await request(app)
+    const raw = await request(server)
       .post('/api/agents/chat/resume')
       .set('Authorization', 'Bearer owner')
       .send({ ...body, conversationId: streamId });
@@ -1115,7 +1143,7 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
     const foregroundPath = `/api/agents/chat/stream/${conversationId}?resume=true`;
     const privatePath = `/api/agents/chat/fixed/stream/${conversationId}`;
     const get = (path, reference, auth = 'owner') => {
-      const query = request(app)
+      const query = request(server)
         .get(path)
         .set('Authorization', `Bearer ${auth}`)
         .set('x-librechat-generation-protocol', '2');
@@ -1203,9 +1231,6 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       return;
     }
 
-    const server = await new Promise((resolve) => {
-      const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
-    });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const dom = new JSDOM('', { url: origin });
     const originalXhr = global.XMLHttpRequest;
@@ -1418,7 +1443,6 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
       dom.window.close();
       global.XMLHttpRequest = originalXhr;
       requests.mockRestore();
-      server.close();
       releaseResume();
       privateStream.abort();
       foregroundStream.abort();
@@ -1654,11 +1678,12 @@ test('signed fixed fire admits and replays one private controller job without to
       return AgentController(req, res, next, initialize, null);
     },
   );
+  const server = await serve(app);
   const oldSecret = process.env.JWT_SECRET;
   process.env.JWT_SECRET = 'local-fixed-dispatch-test';
   let posted;
   const send = (payload, headers) =>
-    request(app).post('/api/agents/chat/fixed/dispatch').set(headers).send(payload);
+    request(server).post('/api/agents/chat/fixed/dispatch').set(headers).send(payload);
   const host = createAgentTriggerExecutionHost({
     getBaseUrl: (options) => {
       expect(options).toEqual({ localOnly: true });

@@ -3,8 +3,13 @@ import type {
   StandardGraph,
   ToolEndCallback as GraphToolEndCallback,
 } from '@librechat/agents';
+import type {
+  AppConfig,
+  UserMethods,
+  MessageMethods,
+  ConversationMethods,
+} from '@librechat/data-schemas';
 import type { Agent, ResourceType, TAttachment, TFile } from 'librechat-data-provider';
-import type { AppConfig, MessageMethods, UserMethods } from '@librechat/data-schemas';
 import type {
   RemoteRunAgents,
   RemoteHandoffDeps,
@@ -40,15 +45,16 @@ import type { DiscoverConnectedAgentsDeps, DiscoverConnectedAgentsResult } from 
 import type { AgentTokenContextLike, RecordUsageDeps, TokenConfigStore } from '../usage';
 import type { ChatRunFileBindings, createChatRunFileBindings } from '../files/binding';
 import type { ResponseTracker, StreamHandlerConfig } from '../responses/handlers';
+import type { SkillHost, ToolExecuteOptions, ToolEndCallback } from '../handlers';
 import type { createResponseAccountingSnapshot } from '../responses/accounting';
 import type { resolveAdmittedCodeEnvironmentDecision } from '~/code/decision';
 import type { ResponseTitle, ResponseTitleParams } from '../responses/title';
 import type { ResolveChatProjectContextDeps } from '~/projects/context';
 import type { GetRemoteAgentPermissionsDeps } from '~/apiKeys/service';
-import type { ToolExecuteOptions, ToolEndCallback } from '../handlers';
 import type { BalanceReservation } from '~/middleware/checkBalance';
 import type { createChatCompletionOutput } from '../openai/output';
 import type { UsageMetadata } from '~/stream/interfaces/IJobStore';
+import type { OwnerTextFactory } from '~/protection/private/owner';
 import type { ResponseStreamFailure } from '../responses/service';
 import type { LoadSkillStatesParams } from '~/skills/skillStates';
 import type { RemoteSdkFileTurn } from '../remoteSdk/attachments';
@@ -59,10 +65,10 @@ import type { buildAgentScopedContext } from '../attachments';
 import type { ToolRoleGrants } from '~/tools/rolePermissions';
 import type { CheckAccessParams } from '~/middleware/access';
 import type { resolveCallerParameters } from './parameters';
-import type { TextKey } from '~/protection/private/crypto';
 import type { maybePrewarmCodeSandbox } from '../prewarm';
 import type { ProjectGrantDeps } from '~/projects/access';
 import type { PreparedTools, ToolBatch } from '../batch';
+import type { openRunContext } from '../turnContext/run';
 import type { AgentExecutionContext } from '../runtime';
 import type { SkillAccessDeps } from '~/skills/access';
 import type { AgentExecutionConnection } from './host';
@@ -75,6 +81,7 @@ import type { WebHistoryHost } from './webHistory';
 import type { KeyRunRecorder } from '../keyRuns';
 import type { FileInputHost } from './documents';
 import type { KeyInput } from '~/apiKeys/grants';
+import type { KeptCallFlows } from '~/mcp/kept';
 import type { checkMCPLoad } from './mcp';
 import type { createRun } from '../run';
 
@@ -184,11 +191,12 @@ export interface RemoteRunFileTurn {
 
 /** What a run uses of the database, beside the agent initializer's own reads. */
 export interface RemoteRunDb
-  extends Pick<ResolveChatProjectContextDeps, 'getConvo' | 'getProjectFiles'>,
+  extends Pick<ResolveChatProjectContextDeps, 'getProjectFiles'>,
     Pick<LoadSkillStatesParams, 'getUserById'>,
     Pick<CheckAccessParams, 'getRoleByName'>,
     Pick<UserMethods, 'isSubagentOwnerAdmissible'>,
-    Pick<MessageMethods, 'addToolRating'>,
+    Pick<MessageMethods, 'addToolRating' | 'findStartNotes'>,
+    Pick<ConversationMethods, 'claimSessionStart' | 'saveStartNotes'>,
     Pick<FileInputHost, 'getOwnedFiles'>,
     Pick<WebHistoryHost, 'getOwnedFileContents'>,
     Pick<RecordUsageDeps, 'spendTokens' | 'spendStructuredTokens'>,
@@ -198,6 +206,12 @@ export interface RemoteRunDb
     Pick<ResponsePricing, 'getValueKey'>,
     PricingFns,
     ProjectGrantDeps {
+  getConvo(
+    ...args: [
+      ...Parameters<ResolveChatProjectContextDeps['getConvo']>,
+      options?: { contextAnchor?: boolean },
+    ]
+  ): ReturnType<ResolveChatProjectContextDeps['getConvo']>;
   recordItemUsage?: UsageWriter;
   bulkInsertTransactions: BulkWriteDeps['insertMany'];
   updateBalance: BulkWriteDeps['updateBalance'];
@@ -216,7 +230,10 @@ export interface RemoteRunDb
 export interface RemoteAgentDeps
   extends Pick<DiscoverConnectedAgentsDeps, 'getAgent'>,
     Pick<RemoteSubagentsDeps<RemoteToolContext>, 'getVersionedAgent' | 'getAppConfig'>,
-    Pick<SkillAccessDeps<SkillId>, 'findAccessibleResources' | 'withDeploymentSkillIds'>,
+    Pick<
+      SkillAccessDeps<SkillId>,
+      'findAccessibleResources' | 'findPluginSkillIds' | 'withDeploymentSkillIds'
+    >,
     Pick<FileInputHost, 'getStrategyFunctions'>,
     GetRemoteAgentPermissionsDeps {
   db: RemoteRunDb;
@@ -224,7 +241,9 @@ export interface RemoteAgentDeps
   initializerDb: Omit<InitializeAgentDbMethods, keyof SkillMethods>;
   getSkillMethods(): SkillMethods;
   /** What the skill tools use when the model calls one. */
-  getSkillToolDeps(): Partial<ToolExecuteOptions>;
+  getSkillToolDeps(): SkillHost & Partial<ToolExecuteOptions>;
+  /** Where the processes meet about an MCP call that one of them keeps open for an answer. */
+  getKeptCalls(): KeptCallFlows;
   buildAgentToolContext(params: { agent: Agent; config: InitializedAgent }): RemoteToolContext;
   /** Whether the deployment, the caller's role and the caller's own setting allow memories. */
   resolveMemoryAvailability(params: {
@@ -237,7 +256,7 @@ export interface RemoteAgentDeps
   getTokenConfigStore(): TokenConfigStore | undefined;
   getMCPManager(): OpenAIRunContextParams['mcpManager'];
   /** The key for the private text a run stores encrypted. */
-  getTextKey(): TextKey | undefined;
+  getOwnerText: OwnerTextFactory;
   /** The key that hides who used an item in the usage records. */
   getUsageKey(): string | Buffer | undefined;
   agentLogHandler: EventHandler;
@@ -300,6 +319,7 @@ export interface RemoteAgentServices
       | 'signal'
       | 'skillNames'
       | 'resolvedSkills'
+      | 'agentId'
       | 'accessibleSkillIds'
       | 'executionProfiles'
     >,
@@ -335,6 +355,10 @@ export interface RemoteAgentServices
   openMemories(
     params: WithoutHttp<Parameters<typeof openRemoteMemories>[0]>,
   ): ReturnType<typeof openRemoteMemories>;
+  /** Plans what a turn of a stored conversation tells the model, as web chat does. */
+  openTurnContext(
+    params: WithoutHttp<Parameters<typeof openRunContext>[0]>,
+  ): ReturnType<typeof openRunContext>;
   applyContext(
     apply: PreparedOpenAIRunPrompt['applyContext'],
     params: WithoutHttp<OpenAIRunContextParams>,

@@ -249,7 +249,7 @@ test('the Playwright merge group matrix is the pull request profile with no lane
   );
   const queued = simulate(workflow, mergeGroup());
   assert.deepEqual(queued.e2e_shards.matrix, profile);
-  assert.equal(profile.include.length, 54);
+  assert.equal(profile.include.length, 40);
   assert.deepEqual(ran(queued).sort(), [
     'agent_host',
     'e2e',
@@ -267,7 +267,7 @@ test('the Playwright merge group matrix is the pull request profile with no lane
   }
   const opened = simulate(workflow, pullRequest('opened'));
   const nightly = simulate(workflow, { event_name: 'schedule', event: {} });
-  assert.equal(nightly.e2e_shards.matrix.include.length, 58);
+  assert.equal(nightly.e2e_shards.matrix.include.length, 46);
   /** A night whose head a push run already passed runs the Redis shards alone. */
   const covered = simulate(
     workflow,
@@ -398,6 +398,48 @@ test('merge group runs never share a concurrency group across queue entries', ()
   }
 });
 
+test('backend and frontend PR change selection skips unselected suites and still rejects failures or unallowed skips', () => {
+  const backendSuite = SUITES.find((entry) => entry.workflow === 'backend-review.yml');
+  const backend = workflows['backend-review.yml'];
+  assert.equal(backend.jobs.changes['runs-on'], 'ubuntu-slim');
+  const apiOnlyOutputs = {
+    changes: { api: 'true', data_schemas: 'false', packages_api: 'false', golden: 'true' },
+  };
+  const apiOnly = simulate(backend, pullRequest('synchronize'), { outputs: apiOnlyOutputs });
+  assert.deepEqual(skipped(apiOnly).sort(), ['test-data-schemas', 'test-packages-api']);
+  assert.equal(gatePasses(backendSuite, apiOnly, pullRequest('synchronize')), true);
+
+  // A failure or unexpected skip in a selected job still fails the gate.
+  for (const result of ['failure', 'cancelled', 'skipped']) {
+    const broken = simulate(backend, pullRequest('synchronize'), {
+      outputs: apiOnlyOutputs,
+      forced: { 'test-api': result },
+    });
+    broken['test-api'].result = result;
+    assert.equal(gatePasses(backendSuite, broken, pullRequest('synchronize')), false, result);
+  }
+
+  // If the changes job itself fails, gate must fail even though dependent jobs are skipped.
+  const brokenChanges = simulate(backend, pullRequest('synchronize'), {
+    forced: { changes: 'failure' },
+  });
+  assert.equal(gatePasses(backendSuite, brokenChanges, pullRequest('synchronize')), false);
+
+  const frontendSuite = SUITES.find((entry) => entry.workflow === 'frontend-review.yml');
+  const frontend = workflows['frontend-review.yml'];
+  assert.equal(frontend.jobs.changes['runs-on'], 'ubuntu-slim');
+  const clientOnlyOutputs = { changes: { chat: 'false', client: 'true' } };
+  const clientOnly = simulate(frontend, pullRequest('synchronize'), { outputs: clientOnlyOutputs });
+  assert.deepEqual(skipped(clientOnly), ['test-packages-chat']);
+  assert.equal(gatePasses(frontendSuite, clientOnly, pullRequest('synchronize')), true);
+
+  const brokenClient = simulate(frontend, pullRequest('synchronize'), {
+    outputs: clientOnlyOutputs,
+    forced: { 'test-ubuntu': 'failure' },
+  });
+  assert.equal(gatePasses(frontendSuite, brokenClient, pullRequest('synchronize')), false);
+});
+
 test('static checks read the merge group base wherever they read the pull request base', () => {
   const text = readFileSync(new URL('static-checks.yml', workflowsDir), 'utf8');
   const reads = text.match(/jq --raw-output .*GITHUB_EVENT_PATH.*/g);
@@ -423,7 +465,13 @@ test('the companion workflow reports a context only for a suite that did not sta
   const none = simulate(workflow, pullRequest('opened'), { outputs: { plan: { contexts: '[]' } } });
   assert.deepEqual(ran(none), ['plan']);
   const failed = simulate(workflow, pullRequest('opened'), { forced: { plan: 'failure' } });
-  assert.deepEqual(skipped(failed).sort(), ['placeholder', 'supersede']);
+  assert.deepEqual(skipped(failed).sort(), ['placeholder', 'supersede', 'unneeded']);
+  /** A browser suite that did not start is told apart from one that passed. */
+  const unneeded = simulate(workflow, pullRequest('opened'), {
+    outputs: { plan: { contexts: '["frontend","e2e"]' } },
+  });
+  assert.deepEqual(ran(unneeded).sort(), ['placeholder', 'plan', 'unneeded']);
+  assert.equal(workflow.jobs.unneeded.name, 'Browser tests not needed');
   const queued = simulate(workflow, mergeGroup());
   assert.deepEqual(ran(queued), ['supersede']);
   assert.deepEqual(supersede.permissions, { contents: 'read', actions: 'write' });
@@ -469,6 +517,19 @@ test('plan reports the suites GitHub did not start and waits for late runs', asy
     SUITES.map((suite) => suite.context),
   );
   assert.deepEqual(sleeps, [10_000, 10_000]);
+
+  /** From 300 files on, the path filters may have missed one: `e2e` stays missing. */
+  const few = await plan({ started: started(docsOnly), sleep, files: 299 });
+  assert.ok(few.includes('e2e'));
+  const many = await plan({ started: started(docsOnly), sleep, files: 300 });
+  assert.deepEqual(
+    many,
+    few.filter((context) => context !== 'e2e'),
+  );
+  assert.equal(
+    workflows['merge-gate.yml'].jobs.plan.steps.at(-1).env.CHANGED_FILES,
+    '${{ github.event.pull_request.changed_files }}',
+  );
 
   Object.keys(polls).forEach((key) => delete polls[key]);
   const late = { 'backend-review.yml': [false, true], 'static-checks.yml': false };

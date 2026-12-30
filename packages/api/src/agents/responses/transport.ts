@@ -13,6 +13,7 @@ import { CONCURRENCY_RETRY_AFTER_SECONDS, CONCURRENT_RUNS_EXCEEDED } from '../li
 import { AgentTriggerDeliveryDeferredError } from '../triggers/engine';
 import { AgentTriggerExecutionError } from '../triggers/host';
 import { selfOriginFromAddress } from '~/app/origin';
+import { wasNotTaken } from '../host/taken';
 import { responseTenantId } from './scope';
 
 export interface BackgroundResponseTransportDependencies {
@@ -20,7 +21,6 @@ export interface BackgroundResponseTransportDependencies {
   /** A BoundAddress must come from the capable process's initialized server.address(). */
   getOrigin: () => string | BoundAddress;
   signingSecret: () => string;
-  acknowledgementTimeoutMs: (record: StoredResponseRecord) => Promise<number>;
   fetch?: (
     input: Parameters<typeof globalThis.fetch>[0],
     init?: Parameters<typeof globalThis.fetch>[1],
@@ -112,6 +112,7 @@ function createResponseWorkerTransport(
   }
   return async (
     record: StoredResponseRecord,
+    { acknowledgementTimeoutMs },
     signal?: AbortSignal,
   ): Promise<{
     status: 'started' | 'resumed' | 'settled';
@@ -130,8 +131,7 @@ function createResponseWorkerTransport(
       (!initialized && !['127.0.0.1', '::1', '[::1]', 'localhost'].includes(origin.hostname))
     )
       throw new Error('Background Responses requires the capable local listener');
-    const timeoutMs = await deps.acknowledgementTimeoutMs(record);
-    const timeout = AbortSignal.timeout(timeoutMs);
+    const timeout = AbortSignal.timeout(acknowledgementTimeoutMs);
     const token = resumeJobs
       ? mintResponseResumeWorkerToken(record, deps.signingSecret())
       : mintBackgroundResponseWorkerToken(record, deps.signingSecret());
@@ -192,9 +192,12 @@ function createResponseWorkerTransport(
       // classified outcome with a stream error.
       if (!classified) await response.body?.cancel();
       const named = refusal.safeParse(body);
+      /** A generation on record is one that an earlier try has started. */
+      const notTaken = !confirmed && wasNotTaken(response);
       throw new AgentTriggerExecutionError('Background response admission rejected', {
         mode: 'fire',
-        certainty: response.status >= 500 ? 'ambiguous' : 'definite',
+        certainty: response.status >= 500 && !notTaken ? 'ambiguous' : 'definite',
+        notTaken,
         retryable: expired || response.status >= 500 || response.status === 429,
         code: named.success ? named.data.error.code : 'response_admission_rejected',
         status: response.status,

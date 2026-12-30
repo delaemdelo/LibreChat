@@ -17,11 +17,13 @@ export * from './resolve-llm-delivery-path';
 export * from './messages';
 export * from './previews';
 export * from './command';
+export * from './secret';
 export * from './errors';
 /* run steps */
 export * from './runSteps';
 /* ui parts */
 export * from './parts';
+export * from './input';
 export * from './a2a';
 export * from './reasoning';
 export * from './toolTiming';
@@ -33,6 +35,7 @@ export * from './exhibits';
 export * from './hidden';
 /* schema helpers  */
 export * from './parsers';
+export * from './placeholders';
 /* custom/dynamic configurations  */
 export * from './generate';
 export * from './models';
@@ -63,6 +66,7 @@ export * from './types/schedules';
 export * from './cadence';
 export * from './types/skills';
 export * from './types/exhibits';
+export * from './types/plugins';
 export * from './types/runs';
 export * from './types/web';
 export * from './types/graph';

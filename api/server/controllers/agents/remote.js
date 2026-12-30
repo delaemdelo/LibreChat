@@ -13,6 +13,7 @@ const {
   getSkillToolDeps,
   getSkillDbMethods,
   buildAgentToolContext,
+  findPluginSkillIds,
   withDeploymentSkillIds,
   resolveMemoryAvailability,
   enrichLoadedToolsWithAgentContext,
@@ -41,7 +42,7 @@ const balance = require('~/server/services/Agents/balance');
 const keyRuns = require('~/server/services/Agents/keyRuns');
 const { getAppConfig, getEndpointsConfig } = require('~/server/services/Config');
 const { getLogStores } = require('~/cache');
-const { getMCPManager } = require('~/config');
+const { getMCPManager, getFlowStateManager, getMCPServersRegistry } = require('~/config');
 const db = require('~/models');
 
 /** What runs of the remote agent API use of this app, bound to one request at a time. */
@@ -69,6 +70,7 @@ module.exports = createRemoteAgentPorts({
   loadCodeApiKey,
   checkSessionsAlive,
   buildAgentToolContext,
+  findPluginSkillIds,
   withDeploymentSkillIds,
   findAccessibleResources,
   getEffectivePermissions,
@@ -78,10 +80,13 @@ module.exports = createRemoteAgentPorts({
   getAccessibleMCPServers,
   getLinkedInstructionsResolver,
   getSkillToolDeps,
+  getKeptCalls: () => getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
   getSkillMethods: getSkillDbMethods,
   skillLearningDeps: getSkillLearningDeps,
+  previewFollow: require('~/server/services/Events/preview'),
   getTokenConfigStore: () => getLogStores(CacheKeys.TOKEN_CONFIG),
   getMCPManager,
+  getMCPRegistry: getMCPServersRegistry,
   getStrategyFunctions,
   contextualizeModelUsage,
   agentLogHandler: agentLogHandlerObj,

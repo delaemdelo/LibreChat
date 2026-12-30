@@ -13,12 +13,14 @@ import type {
   ResponseReviewDecisionReceipt,
 } from 'librechat-data-provider';
 import type { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
+import type { ToolInputResumeValue } from '../hitl/input';
 import type { GenerationJob } from '~/types/stream';
 import type { DecisionHold } from '../balance';
 import { resolveAskUserQuestionResume, resolveToolApprovalResume } from '../hitl/resume';
+import { responseTenantId, responseProcessId } from './scope';
+import { resolveToolInputResume } from '../hitl/input';
 import { canonicalResponseJSON } from './background';
 import { publishResponseDispatch } from './outbox';
-import { responseTenantId } from './scope';
 
 export type ResponseDecisionResolution =
   | {
@@ -34,7 +36,8 @@ export type ResponseDecisionResolution =
         ReturnType<typeof resolveToolApprovalResume>,
         { resumeValue: object }
       >['resumeValue'];
-    };
+    }
+  | { type: 'tool_input'; value: ToolInputResumeValue };
 
 /** Keep question batches distinct from arbitrary tool-call identifiers. */
 export function resolveResponseReviewDecision(
@@ -53,6 +56,12 @@ export function resolveResponseReviewDecision(
       ? { resolution: { type: 'tool_approval', value: mapped.resumeValue } }
       : { status: mapped.status };
   }
+  if (action.payload?.type === 'tool_input') {
+    const mapped = resolveToolInputResume(action.payload, decision.inputs);
+    return 'resumeValue' in mapped
+      ? { resolution: { type: 'tool_input', value: mapped.resumeValue } }
+      : { status: mapped.status };
+  }
   return { status: 400 };
 }
 
@@ -60,6 +69,8 @@ export interface ResponseDecisionDependencies {
   onDispatchError?: (error: unknown) => void;
   storage: ResponseStorage;
   jobs: Pick<GenerationJobManagerClass, 'getJob'>;
+  /** The process holding the paused runs whose decisions arrive here. */
+  processId?: () => Promise<string | undefined>;
   /** The owner's current config while the original credential still has access, else `false`. */
   authorize: (record: StoredResponseRecord) => Promise<AppConfig | false>;
   /** Holds the cost of resuming against the owner's balance, for the worker of this intent. */
@@ -156,10 +167,11 @@ export function createResponseDecisionSubmission(
       action.expiresAt !== review.expiresAt
     )
       return unavailable;
+    const kind = action.payload?.type;
     if (
-      (action.payload?.type === 'ask_user_question' && decision.decisions != null) ||
-      (action.payload?.type === 'tool_approval' &&
-        (decision.answer != null || decision.answers != null)) ||
+      (kind !== 'tool_approval' && decision.decisions != null) ||
+      (kind !== 'ask_user_question' && (decision.answer != null || decision.answers != null)) ||
+      (kind !== 'tool_input' && decision.inputs != null) ||
       (decision.answer != null && decision.answers != null)
     )
       return invalid;
@@ -250,6 +262,7 @@ export function createResponseDecisionSubmission(
             actionId: decision.actionId,
             previousProviderExecutionId: review.providerExecutionId,
             providerExecutionId: randomUUID(),
+            processId: await responseProcessId(record, deps.processId),
             fingerprint,
             decisionJSON,
             resolutionJSON,

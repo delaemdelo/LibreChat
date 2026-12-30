@@ -12,9 +12,12 @@ import {
   getDeploymentSkillIds,
   initializeDeploymentSkills,
   loadDeploymentSkillsFromDirectory,
+  loadSkillFromDirectory,
   mergeDeploymentSkillIds,
   resolveDeploymentSkillDirectory,
 } from '../deployment';
+import { parseStructuredSkillFrontmatter } from '../markdown';
+import { parseSkillMarkdown } from '../parse';
 
 const DESCRIPTION = 'Use this skill when the deployment needs a shared testing fixture.';
 
@@ -175,6 +178,43 @@ describe('getDeploymentSkillDownloadStream', () => {
     stream.destroy();
 
     await expect(closed).resolves.toBeUndefined();
+  });
+});
+
+describe('SKILL.md opening lines', () => {
+  const fields = `name: analysis-kit\ndescription: ${DESCRIPTION}\nalways-apply: true`;
+  const header = (line: string) => `${line}\n${fields}\n---\nBody`;
+
+  it.each([
+    ['plain', header('---'), true],
+    ['comment', header('--- # note'), true],
+    ['spaces and tab', header('---  \t'), true],
+    ['Windows', header('---\t# note  ').replaceAll('\n', '\r\n'), true],
+    ['byte order mark', header('\uFEFF--- # name: ignored'), true],
+    ['horizontal rule', header('----'), false],
+    ['text', header('---text'), false],
+    ['adjacent hash', header('---#note'), false],
+    ['unclosed', `--- # note\n${fields}`, false],
+    ['empty', '---\n---\nBody', false],
+  ] as const)('%s', async (_label, content, valid) => {
+    const root = await makeTempRoot();
+    const directory = await writeDeploymentSkill(root, { frontmatter: content });
+    const parsed = parseSkillMarkdown(content);
+    const editor = parseStructuredSkillFrontmatter(content);
+    const loaded = loadSkillFromDirectory(
+      { directory, relativeDirectory: 'skill/analysis-kit' },
+      root,
+    );
+    if (!valid) {
+      expect(parsed.alwaysApply).toBeUndefined();
+      expect(editor.frontmatter?.['always-apply']).toBeUndefined();
+      await expect(loaded).rejects.toThrow(/name|missing closing/);
+      return;
+    }
+    const expected = { name: 'analysis-kit', description: DESCRIPTION, alwaysApply: true };
+    expect(parsed).toMatchObject(expected);
+    expect(editor.frontmatter).toMatchObject({ 'always-apply': true });
+    await expect(loaded).resolves.toMatchObject(expected);
   });
 });
 
@@ -358,6 +398,46 @@ describe('loadDeploymentSkillsFromDirectory', () => {
 });
 
 describe('createDeploymentSkillMethods', () => {
+  it('puts deployment skills into the model list, and counts them against its limit', async () => {
+    const root = await makeTempRoot();
+    await writeDeploymentSkill(root, {
+      skillsDir: 'config/skills',
+      name: 'kit-one',
+      frontmatter: `---\nname: kit-one\ndescription: ${DESCRIPTION}\n---\n\nKit body`,
+    });
+    await initializeDeploymentSkills({
+      projectRoot: root,
+      env: { [DEPLOYMENT_SKILLS_DIR_ENV]: 'config/skills' },
+    });
+    const stored = {
+      _id: new Types.ObjectId(),
+      name: 'db-skill',
+      description: 'A persisted skill.',
+      author: new Types.ObjectId(),
+      version: 1,
+      fileCount: 0,
+    };
+    const methods = createDeploymentSkillMethods({
+      listSkillsByAccess: async (
+        _params: Parameters<NonNullable<DeploymentSkillBaseMethods['listSkillsByAccess']>>[0],
+      ) => ({
+        skills: [stored],
+        has_more: false,
+        after: null,
+      }),
+    });
+    const accessibleIds = mergeDeploymentSkillIds([stored._id]);
+    const listed = { on: [], off: [], allOn: true };
+
+    const whole = await methods.listSkillsByAccess?.({ accessibleIds, limit: 2, listed });
+    const cut = await methods.listSkillsByAccess?.({ accessibleIds, limit: 1, listed });
+
+    expect(whole?.skills.map((skill) => skill.name)).toEqual(['kit-one', 'db-skill']);
+    expect(whole?.has_more).toBe(false);
+    expect(cut?.skills.map((skill) => skill.name)).toEqual(['kit-one']);
+    expect(cut?.has_more).toBe(true);
+  });
+
   it('merges deployment skills into read paths while stripping them from DB calls', async () => {
     const root = await makeTempRoot();
     await writeDeploymentSkill(root, {
@@ -458,8 +538,8 @@ describe('createDeploymentSkillMethods', () => {
       isExecutable: false,
       author: expect.any(Types.ObjectId),
     });
-    expect(guideFile?.createdAt.getTime()).toEqual(expect.any(Number));
-    expect(guideFile?.updatedAt.getTime()).toEqual(expect.any(Number));
+    expect(guideFile?.createdAt?.getTime()).toEqual(expect.any(Number));
+    expect(guideFile?.updatedAt?.getTime()).toEqual(expect.any(Number));
     expect(guideFile).not.toHaveProperty('content');
     expect(base.listSkillFiles).not.toHaveBeenCalled();
 

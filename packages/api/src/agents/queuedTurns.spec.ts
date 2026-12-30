@@ -106,10 +106,12 @@ function resolverMethods() {
       }),
     ),
     releaseAgentQueuedTurn: jest.fn(async () => ({ outcome: 'released' as const, turn })),
-    beginAgentQueuedTurnAdmission: jest.fn(async () => ({
-      outcome: 'started' as const,
-      turn,
-    })),
+    beginAgentQueuedTurnAdmission: jest.fn(
+      async (..._args: Parameters<AgentQueuedTurnMethods['beginAgentQueuedTurnAdmission']>) => ({
+        outcome: 'started' as const,
+        turn,
+      }),
+    ),
     getEffectiveAgentQueuedTurnPredecessor: jest.fn(
       async (
         ..._args: Parameters<AgentQueuedTurnMethods['getEffectiveAgentQueuedTurnPredecessor']>
@@ -120,6 +122,7 @@ function resolverMethods() {
       turn: { ...turn, status: 'admitted' as const },
     })),
     hasAgentQueuedTurnAdmissionReceipt: jest.fn(async () => true),
+    getAgentQueuedTurnResentAt: jest.fn(async (): Promise<Date | null> => null),
   };
   return {
     methods: methods as unknown as AgentQueuedTurnMethods &
@@ -184,6 +187,35 @@ describe('Agent queued-turn continuation', () => {
       const prepared = await resolve(delivery, { idempotencyKey: 'delivery-1' } as never);
       expect(prepared?.status).toBe('ready');
       expect(prepared?.status === 'ready' && prepared.codeApprovalMode).toBe(mode);
+    },
+  );
+
+  it.each([undefined, NOW - 1_500])(
+    'hands over the mode a message was sent with, and when: %s',
+    async (sentAt) => {
+      const { methods, spies } = resolverMethods();
+      spies.getConvo.mockResolvedValue({
+        tenantId: 'tenant-1',
+        agent_id: 'agent-1',
+        ...{ codeApprovalMode: 'ask' },
+      });
+      const turn = {
+        ...claim(),
+        codeApprovalMode: 'fullAccess' as const,
+        ...(sentAt != null && { codeApprovalModeSentAt: new Date(sentAt) }),
+      };
+      spies.claimNextAgentQueuedTurn.mockResolvedValue({ outcome: 'acquired', claim: turn });
+      const resolve = createAgentQueuedTurnResolver({
+        methods,
+        getGenerationJob: async () => null,
+      });
+      await expect(
+        resolve(envelope(), { idempotencyKey: 'delivery-1' } as never),
+      ).resolves.toMatchObject({
+        status: 'ready',
+        codeApprovalMode: 'fullAccess',
+        codeApprovalModeSentAt: sentAt ?? turn.createdAt.getTime(),
+      });
     },
   );
 
@@ -511,6 +543,38 @@ describe('Agent queued-turn continuation', () => {
     expect(spies.markAgentQueuedTurnAdmitted).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['one that has settled', { status: 'complete' }, NOW + 50],
+    ['one whose job expired', null, NOW + 50],
+    [
+      'none when this delivery started it',
+      { status: 'complete', metadata: { idempotencyClientRequestId: 'trigger-1' } },
+      undefined,
+    ],
+  ])('admits behind the latest generation: %s', async (_case, job, latest) => {
+    const { methods, spies } = resolverMethods();
+    const reads: string[] = [];
+    const resolve = createAgentQueuedTurnResolver({
+      methods,
+      getGenerationJob: async () => {
+        reads.push('job');
+        return job;
+      },
+      getGenerationEpoch: async () => {
+        reads.push('epoch');
+        return NOW + 50;
+      },
+      now: () => NOW,
+      claimBy: 'worker-1',
+    });
+
+    await resolve(envelope(), { idempotencyKey: 'trigger-1' });
+
+    const [[input]] = spies.beginAgentQueuedTurnAdmission.mock.calls;
+    expect(input.settledGenerationCreatedAt).toBe(latest);
+    expect(reads).toEqual(['epoch', 'job']);
+  });
+
   it('uses the latest admitted queued generation as the effective predecessor epoch', async () => {
     const { methods, spies } = resolverMethods();
     const claimed = claim();
@@ -674,6 +738,80 @@ describe('Agent queued-turn continuation', () => {
       }),
     );
     expect(spies.getMessages).toHaveBeenCalledTimes(1);
+  });
+
+  describe('while an earlier message is sent out of the queue', () => {
+    const SENT = NOW - 10_000;
+    const attempt = async ({
+      resentAt = new Date(SENT),
+      epoch = SENT - 1,
+      lockMs = 60_000,
+    }: {
+      resentAt?: Date | null;
+      epoch?: number;
+      lockMs?: number;
+    } = {}): Promise<{ result: unknown; spies: ReturnType<typeof resolverMethods>['spies'] }> => {
+      const { methods, spies } = resolverMethods();
+      spies.getAgentQueuedTurnResentAt.mockResolvedValue(resentAt);
+      const resolve = createAgentQueuedTurnResolver({
+        methods,
+        getGenerationEpoch: async () => epoch,
+        getGenerationJob: async () => ({ status: 'error', createdAt: epoch }),
+        getSendLockMs: async () => lockMs,
+        now: () => NOW,
+        claimBy: 'worker-1',
+      });
+      const [outcome] = await Promise.allSettled([
+        resolve(envelope(), { idempotencyKey: 'trigger-1' }),
+      ]);
+      return { result: outcome.status === 'fulfilled' ? outcome.value : outcome.reason, spies };
+    };
+
+    it('waits for the run of that message', async () => {
+      const { result, spies } = await attempt();
+      expect(result).toMatchObject({
+        code: 'PARENT_NOT_READY',
+        retryable: true,
+        deferWithoutAttempt: true,
+      });
+      expect(spies.releaseAgentQueuedTurn).toHaveBeenCalledTimes(1);
+      expect(spies.releaseAgentQueuedTurn).toHaveBeenCalledWith(
+        expect.not.objectContaining({ disposition: 'dead' }),
+      );
+    });
+
+    it.each([
+      ['no message was sent', { resentAt: null }],
+      ['the run of that message failed as well', { epoch: SENT + 1 }],
+      ['that message never started', { lockMs: 10_000 }],
+    ])('is held for its sender when %s', async (_name, given) => {
+      const { result, spies } = await attempt(given);
+      expect(result).toEqual({ status: 'settled' });
+      expect(spies.releaseAgentQueuedTurn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          disposition: 'dead',
+          failure: expect.objectContaining({ code: 'PREDECESSOR_FAILED' }),
+        }),
+      );
+    });
+
+    it('is tried again when that cannot be told', async () => {
+      const { methods, spies } = resolverMethods();
+      spies.getAgentQueuedTurnResentAt.mockRejectedValue(new Error('no database'));
+      const resolve = createAgentQueuedTurnResolver({
+        methods,
+        getGenerationJob: async () => ({ status: 'error' }),
+        now: () => NOW,
+        claimBy: 'worker-1',
+      });
+      await expect(resolve(envelope(), { idempotencyKey: 'trigger-1' })).rejects.toMatchObject({
+        code: 'QUEUED_TURN_PREPARATION_UNAVAILABLE',
+        deferWithoutAttempt: true,
+      });
+      expect(spies.releaseAgentQueuedTurn).toHaveBeenCalledWith(
+        expect.not.objectContaining({ disposition: 'dead' }),
+      );
+    });
   });
 
   it.each([
@@ -908,6 +1046,30 @@ describe('Agent queued-turn continuation', () => {
         claimId: 'trigger-1',
         claimBy: 'worker-1',
         disposition: 'retry',
+      }),
+    );
+  });
+
+  it('gives a message back as waiting while no run process takes it', async () => {
+    const { methods, spies } = resolverMethods();
+    const resolve = createAgentQueuedTurnResolver({
+      methods,
+      getGenerationJob: async () => null,
+      now: () => NOW,
+      claimBy: 'worker-1',
+    });
+    const prepared = await resolve(envelope(), { idempotencyKey: 'trigger-1' });
+    if (prepared?.status !== 'ready') {
+      throw new Error('Expected a ready queued turn');
+    }
+    await prepared.releaseWhileWaiting?.();
+    expect(spies.releaseAgentQueuedTurn).toHaveBeenCalledTimes(1);
+    expect(spies.releaseAgentQueuedTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        queuedTurnId: 'queued-turn-1',
+        claimId: 'trigger-1',
+        disposition: 'retry',
+        waiting: true,
       }),
     );
   });

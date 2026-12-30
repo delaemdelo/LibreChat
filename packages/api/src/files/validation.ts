@@ -9,8 +9,9 @@ import {
 } from 'librechat-data-provider';
 import type { PdfPageCountConfig, PdfPageCountLimits } from 'librechat-data-provider';
 import type { ProviderRoute } from './route';
+import { DocumentServiceError } from './upload/errors';
+import { readPdfPageCount } from './documents/reader';
 import { getModelMaxTokens } from '~/utils/tokens';
-import { parsePdfInProcess } from './pdf-process';
 import { isProviderEndpoint } from './route';
 
 /**
@@ -64,6 +65,7 @@ export interface AudioValidationResult {
 }
 
 export interface ImageValidationResult {
+  limit?: number;
   isValid: boolean;
   error?: string;
 }
@@ -161,6 +163,12 @@ export async function countPdfPages(
       const count = await parsePdfPageCount(pdfBuffer, limits);
       cachePdfPageCount(key, count);
       return count;
+    } catch (error) {
+      /* Nothing was learned about this PDF, so the next turn asks again. */
+      if (error instanceof DocumentServiceError) {
+        return null;
+      }
+      throw error;
     } finally {
       inFlightPdfPageCounts.delete(key);
     }
@@ -174,7 +182,7 @@ async function parsePdfPageCount(
   pdfBuffer: Buffer,
   limits: PdfPageCountLimits,
 ): Promise<number | null> {
-  const count = await parsePdfInProcess(pdfBuffer, limits);
+  const count = await readPdfPageCount(pdfBuffer, limits);
   if (count === null) {
     logger.warn('Could not count PDF pages, leaving the page limit to the provider');
   }
@@ -522,32 +530,24 @@ export async function validateImage(
   configuredFileSizeLimit?: number,
   route: ProviderRoute = {},
 ): Promise<ImageValidationResult> {
+  // As in the replay filter, zero imposes no admin cap. Provider limits still apply.
+  let limit = configuredFileSizeLimit || undefined;
   if (provider === Providers.GOOGLE || provider === Providers.VERTEXAI) {
-    const providerLimit = provider === Providers.VERTEXAI ? VERTEX_FILE_LIMIT : GEMINI_FILE_LIMIT;
-    const effectiveLimit = configuredFileSizeLimit ?? providerLimit;
-
-    if (fileSize > effectiveLimit) {
-      const limitMB = Math.round(effectiveLimit / (1024 * 1024));
-      return {
-        isValid: false,
-        error: `Image file size (${Math.round(fileSize / (1024 * 1024))}MB) exceeds the ${limitMB}MB limit`,
-      };
-    }
+    limit ??= provider === Providers.VERTEXAI ? VERTEX_FILE_LIMIT : GEMINI_FILE_LIMIT;
+  } else if (provider === Providers.ANTHROPIC) {
+    limit ??=
+      !route.vertex && isProviderEndpoint(route.endpoint ?? provider)
+        ? ANTHROPIC_IMAGE_LIMIT
+        : ANTHROPIC_HOSTED_IMAGE_LIMIT;
   }
 
-  if (provider === Providers.ANTHROPIC) {
-    const providerLimit = isProviderEndpoint(route.endpoint ?? provider)
-      ? ANTHROPIC_IMAGE_LIMIT
-      : ANTHROPIC_HOSTED_IMAGE_LIMIT;
-    const effectiveLimit = configuredFileSizeLimit ?? providerLimit;
-
-    if (fileSize > effectiveLimit) {
-      const limitMB = Number((effectiveLimit / (1024 * 1024)).toFixed(1));
-      return {
-        isValid: false,
-        error: `Image file size (${(fileSize / (1024 * 1024)).toFixed(1)}MB) exceeds the ${limitMB}MB limit`,
-      };
-    }
+  if (limit != null && fileSize > limit) {
+    const limitMB = Number((limit / (1024 * 1024)).toFixed(1));
+    return {
+      isValid: false,
+      limit,
+      error: `Image file size (${(fileSize / (1024 * 1024)).toFixed(1)}MB) exceeds the ${limitMB}MB limit`,
+    };
   }
 
   if (!imageBuffer || imageBuffer.length < 10) {

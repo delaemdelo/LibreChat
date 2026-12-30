@@ -9,6 +9,7 @@ import {
   AGENT_BACKGROUND_COMPLETION_RESULT_MAX_CHARS_DEFAULT,
   CODE_ENVIRONMENT_READ_FILE_DEFAULT_LINES,
   CODE_ENVIRONMENT_READ_FILE_HARD_MAX_LINES,
+  ImageDelivery,
   hasActivePiiFields,
   hasActivePiiPatterns,
   hasToolCallErrorPrefix,
@@ -30,6 +31,7 @@ import type {
 } from '@librechat/agents';
 import type {
   CodeEnvRef,
+  ResourceType,
   PtcToolCallEvent,
   SkillLearningMode,
   TSkillLearningStamp,
@@ -61,14 +63,17 @@ import type {
   BackgroundToolWakeupRegistration,
   PendingBackgroundCompletionControls,
 } from './backgroundCompletion';
+import type { SkillUse, SkillUser, SkillCandidate, SkillUseCheck } from '~/skills/access';
 import type { SkillRevisionDeps, SkillSuggestionDeps } from '~/skills/revisions';
 import type { SkillFileRecord, PrimeSkillFilesResult } from './skillFiles';
+import type { MCPQuestionAccess, MCPQuestionReply } from '~/mcp/questions';
 import type { RunGrantExecution } from '~/agents/authority/execution';
 import type { InterruptibleToolBatchRequest } from './steering/tools';
 import type { ToolExecutionIdentity } from '~/telemetry/tools';
 import type { ToolBatchLoader } from '~/protection/calculator';
 import type { RunContext } from '~/agents/authority/trigger';
 import type { ArtifactDeliveryFailure } from '~/files/code';
+import type { AskingToolBatchRequest } from './hitl/input';
 import type { BackgroundToolResultState } from './harvest';
 import type { SandboxTextReader } from '~/files/code/text';
 import type { WorkspaceEditMatching } from '~/code/edits';
@@ -80,8 +85,13 @@ import type { ToolProgressEmitter } from './progress';
 import type { SkillCallRecord } from './aggregation';
 import type { CodeApiUploadRegistry } from '~/utils';
 import type { TurnUsage } from '~/insights/record';
+import type { BackgroundTask } from './background';
 import type { CallTrack } from '~/insights/tools';
+import type { CodeToolBatch } from './hitl/code';
+import type { KeptCallFlows } from '~/mcp/kept';
 import type { ServerRequest } from '~/types';
+import type { PtcTraceParams } from './ptc';
+import type { SkillScope } from './skills';
 import type { TextEdit } from './edits';
 import {
   backgroundTaskRegistry,
@@ -110,9 +120,11 @@ import {
   LIST_WORKSPACE_FILES_TOOL_NAME,
   MODEL_ONLY_ARTIFACT_KEY,
   SEARCH_WORKSPACE_TOOL_NAME,
+  isModelOnlyArtifact,
   isCodeFileToolName,
   isCodeSessionToolName,
   isFileResourceToolName,
+  isRunFileCodeTool,
   unknownFileToolArguments,
 } from './tools';
 import {
@@ -197,16 +209,20 @@ import {
   storesSkillReferences,
   selectCodeEnvSkillFiles,
 } from '~/skills/codeEnv';
-import { FilesUnavailableError, getProvisionedCodeFileNotice } from '~/files/provision/callback';
 import { editConflictExcerptText, formatEditConflict, parseEditConflict } from '~/code/edits';
+import { FilesUnavailableError, getProvisionedFileNotice } from '~/files/provision/callback';
 import { skillEditTitle, withSkillRevision, storeSkillSuggestion } from '~/skills/revisions';
+import { toInputRequired, createKeepAccess, getBackgroundAdvice } from '~/mcp/questions';
 import { runWithDetachedTelemetry, withDetachedTelemetry } from '~/protection/detached';
 import { buildSkillPrimeMessage, isSkillFilePath, SKILL_FILE_PREFIX } from './skills';
 import { explainWorkspacePathRejection, toWorkspaceRelativePath } from '~/code/paths';
 import { CODE_FILE_CONTEXT_ROOTS, getCodeFileLocation } from '~/files/code/priming';
 import { resolveCallerCapabilityProjectionSnapshot } from './callerCapabilities';
 import { SteerToolInterrupt, interruptedToolResult } from './steering/tools';
+import { RunFileAccessError, RunFileExpiredError } from './files/members';
 import { BACKGROUND_TOOL_INVOCATION_CONFIG_KEY } from './invocation';
+import { imageSaveFailure, withImageNotice } from '~/files/feedback';
+import { instrumentPtcToolMap, traceRefusedPtcCalls } from './ptc';
 import { bindCalculatorLoader } from '~/protection/calculator';
 import { mergeCodeFilesIntoContext } from './codeFilesSession';
 import { DEFAULT_SKILL_IMPORT_LIMITS } from '~/skills/limits';
@@ -219,24 +235,33 @@ import { unknownArgumentsMessage } from '~/code/arguments';
 import { createSkillContentDigest } from './compatibility';
 import { isMissingSandboxPathError } from '~/files/code';
 import { observeToolExecution } from '~/telemetry/tools';
+import { getApprovalTtlMs } from '~/agents/checkpointer';
 import { MCP_TOOL_NOT_SELECTED } from '~/mcp/selection';
 import { applyHostTextEdits } from './files/processing';
 import { deleteSkillWithRetry } from '~/skills/cleanup';
 import { createToolProgressReporter } from './progress';
 import { checkBackgroundTask } from './backgroundWait';
+import { isMcpImageToolName } from '~/files/watermark';
+import { createToolPreparation } from './preparation';
+import { MCPToolRateLimitError } from '~/mcp/errors';
 import { resolveDownloadPath } from '~/storage/path';
 import { isMCPTool } from '~/tools/classification';
 import { getShutdownSignal } from '~/app/shutdown';
 import { TOOL_NOT_SELECTED } from '~/tools/scope';
+import { isRemoteImageUrl } from '~/mcp/parsers';
 import { HostEditError } from './files/matching';
+import { isMCPQuestion } from '~/mcp/questions';
 import { AuthoredSkillState } from './authored';
 import { cleanCodeToolOutput } from './cleanup';
 import { primeSkillFiles } from './skillFiles';
-import { instrumentPtcToolMap } from './ptc';
 import { markSandboxReady } from './prewarm';
+import { bindKeptCalls } from './hitl/kept';
 import { normalizeEditArgs } from './edits';
+import { dropKeptCall } from '~/mcp/kept';
 
 export interface ToolEndCallbackData {
+  /** Set by the host after execution if some generated images could not be delivered. */
+  imageSaveError?: string;
   /** The executed call's arguments. The stream-consumer tool-end path cannot
    * reconstruct these, so the execution handler — which owns both halves —
    * must supply them for consumers that fence on the input (the event-actor
@@ -354,7 +379,19 @@ export function createOwnedToolEndHandler(
   };
 }
 
-export interface ToolExecuteOptions {
+/** A host offering skill lookup or creation must supply the live use check. */
+export type SkillHost =
+  | { checkSkillUse: SkillUseCheck }
+  | {
+      checkSkillUse?: never;
+      getSkillByName?: never;
+      getAuthorSkillByName?: never;
+      createSkill?: never;
+    };
+
+export type ToolExecuteOptions = ToolOptions & SkillHost;
+
+interface ToolOptions {
   turnUsage?: TurnUsage;
   /** Host observer, called only after authoring has bound an authorized identity. */
   onSkillAuthored?: (binding: Pick<AuthoredSkillBinding, 'name' | 'id' | 'primed'>) => void;
@@ -376,12 +413,19 @@ export interface ToolExecuteOptions {
   foregroundRunId?: string;
   /** Loads tools by name, using agentId to look up agent-specific context */
   loadTools: ToolBatchLoader;
+  /** Where the processes meet about an MCP call that one of them keeps open for an answer. */
+  keptCalls?: KeptCallFlows;
+  /** What the person must still have access to for a kept call to go on. An agent, if not given. */
+  agentResourceType?: ResourceType.REMOTE_AGENT;
   /** Trusted detached-subagent task scope for polling and parent controls. */
   subagentTasks?: SubagentTaskConfig;
   /** Shared-file grants and tool contexts scoped to the executing run instance. */
   runFiles?: Pick<RunFileSession, 'isActive' | 'prepareTools' | 'withCodeExecution'>;
   /** Trusted deployment gate for cooperative ordinary-tool cancellation. */
   ordinaryToolCancellation?: boolean;
+  /** The run waits for the calls it starts in the background and cancels the rest, so code calls
+   *  need no `persistBackgroundCodeResult`: the poll of the same run delivers their files. */
+  backgroundEndsWithRun?: boolean;
   /** Deployment-configured cap for terminal output copied into durable receipts. */
   backgroundCompletionResultMaxChars?: number;
   /** Callback to process tool artifacts (code output files, file citations, etc.) */
@@ -485,7 +529,12 @@ export interface ToolExecuteOptions {
   getSkillByName?: (
     name: string,
     accessibleIds: Types.ObjectId[],
-    options?: { preferUserInvocable?: boolean; preferModelInvocable?: boolean },
+    options?: {
+      preferUserInvocable?: boolean;
+      preferModelInvocable?: boolean;
+      /** Only a match the caller may use is returned, see `checkSkillUse`. */
+      accept?: (skill: SkillCandidate) => Promise<boolean>;
+    },
   ) => Promise<{
     body: string;
     name: string;
@@ -498,7 +547,7 @@ export interface ToolExecuteOptions {
      *  prior cache entry. */
     version: number;
     fileCount: number;
-    source?: 'inline' | 'github' | 'notion' | 'deployment' | 'marketplace';
+    source?: 'inline' | 'github' | 'notion' | 'deployment' | 'marketplace' | 'plugin';
     /** True for deployment-directory skills that are loaded in memory. */
     deployment?: boolean;
     /** Owner-set learning mode; read by the write gate, never derived from content. */
@@ -540,7 +589,7 @@ export interface ToolExecuteOptions {
     _id: Types.ObjectId;
     version: number;
     fileCount: number;
-    source?: 'inline' | 'github' | 'notion' | 'deployment' | 'marketplace';
+    source?: 'inline' | 'github' | 'notion' | 'deployment' | 'marketplace' | 'plugin';
     disableModelInvocation?: boolean;
   } | null>;
   /** Creates a skill from a tool-authored SKILL.md body. */
@@ -585,12 +634,15 @@ export interface ToolExecuteOptions {
     | { status: 'conflict'; current: { _id: Types.ObjectId; name: string; version: number } }
     | { status: 'not_found' }
   >;
+  getDeploymentSkillIdByName?: (name: string) => string | undefined;
   /** Checks role-level skill creation permission for the current user. */
-  canCreateSkill?: (params: { req: ServerRequest }) => Promise<boolean>;
+  canCreateSkill?: (params: { req: ServerRequest; user: SkillUser }) => Promise<boolean>;
   /** Checks resource-level edit permission for an existing skill. */
   canEditSkill?: (params: {
     req: ServerRequest;
     skillId: Types.ObjectId | string;
+    /** The user as stored now; left out, the request's is used. */
+    user?: { role?: string; idOnTheSource?: string | null };
   }) => Promise<boolean>;
   /** Grants SKILL_OWNER to the current user after a tool-created skill is inserted. */
   grantSkillOwner?: (params: {
@@ -613,7 +665,10 @@ export interface ToolExecuteOptions {
     relativePath: string;
   }>;
   /** Lists files bundled with a skill (for code env priming) */
-  listSkillFiles?: (skillId: Types.ObjectId | string) => Promise<SkillFileRecord[]>;
+  listSkillFiles?: (
+    skillId: Types.ObjectId | string,
+    version?: number,
+  ) => Promise<SkillFileRecord[]>;
   /** Storage strategy resolver for skill file streaming */
   getStrategyFunctions?: (source: string) => {
     getDownloadStream?: (req: ServerRequest, filepath: string) => Promise<NodeJS.ReadableStream>;
@@ -663,6 +718,8 @@ export interface ToolExecuteOptions {
   getSkillFileByPath?: (
     skillId: Types.ObjectId | string,
     relativePath: string,
+    /** Of the skill that was looked up. Its files may belong to a newer one by now. */
+    version?: number,
   ) => Promise<{
     file_id?: string;
     content?: string;
@@ -994,7 +1051,7 @@ function getThrownValueMessage(error: unknown): string {
   return stringifyThrownValue(error);
 }
 
-function appendCodeProvisionNotice(result: ToolExecuteResult, notice: string): ToolExecuteResult {
+function appendFileNotice(result: ToolExecuteResult, notice: string): ToolExecuteResult {
   if (result.status === 'error') {
     if (typeof result.errorMessage === 'string') {
       return {
@@ -1040,7 +1097,8 @@ function toolFailureResult(
     content: '',
     errorMessage,
   };
-  const kind = workspaceErrorKind(error);
+  const isOutside = error instanceof MCPToolRateLimitError || isMCPQuestion(error);
+  const kind = isOutside ? 'environment' : workspaceErrorKind(error);
   if (kind != null) result.errorKind = kind;
   const cause = workspaceCause(error);
   if (cause != null) result.cause = cause;
@@ -1378,10 +1436,18 @@ const SKILL_FILE_TOOLS = new Set<string>([
   EDIT_FILE_TOOL_NAME,
 ]);
 
-/** A file tool pointed at stored skill files, which the host answers without the sandbox. */
-function readsSkillFile(tc: ToolCallRequest): boolean {
+/** Only explicit skills/ paths are independent of a sandbox that was available at startup. */
+function canUseSkillStorage(tc: ToolCallRequest, withoutCode: boolean): boolean {
+  if (tc.name === Constants.SKILL_TOOL) return withoutCode;
+  if (!SKILL_FILE_TOOLS.has(tc.name)) return false;
   const { path } = tc.args as { path?: unknown };
-  return typeof path === 'string' && isSkillFilePath(path);
+  if (typeof path !== 'string') return false;
+  if (isSkillFilePath(path)) return true;
+  if (!withoutCode || tc.name !== Constants.READ_FILE || path.startsWith('workspace/')) {
+    return false;
+  }
+  const slash = path.indexOf('/');
+  return slash > 0 && slash < path.length - 1;
 }
 
 function modelBoundContentFilterErrorMessage(
@@ -2936,6 +3002,7 @@ async function resolveSkillForAuthoring(
   skillName: string,
   mergedConfigurable: Record<string, unknown>,
   options: ToolExecuteOptions,
+  use: SkillUse,
 ): Promise<AuthoringSkill | null> {
   const { getSkillByName } = options;
   if (!getSkillByName) {
@@ -2947,7 +3014,9 @@ async function resolveSkillForAuthoring(
   const pinnedIdString =
     getAuthoredSkillId(skillName, mergedConfigurable) ?? skillPrimedIdsByName[skillName];
   if (pinnedIdString) {
-    return await getSkillByName(skillName, [new Types.ObjectId(pinnedIdString)], {});
+    return await getSkillByName(skillName, [new Types.ObjectId(pinnedIdString)], {
+      accept: use.accept,
+    });
   }
 
   const accessibleIds = (mergedConfigurable?.accessibleSkillIds as Types.ObjectId[]) ?? [];
@@ -2955,7 +3024,10 @@ async function resolveSkillForAuthoring(
     return null;
   }
 
-  return await getSkillByName(skillName, accessibleIds, { preferModelInvocable: true });
+  return await getSkillByName(skillName, accessibleIds, {
+    preferModelInvocable: true,
+    accept: use.accept,
+  });
 }
 
 async function resolveAuthorSkillForCurrentUser({
@@ -2964,12 +3036,14 @@ async function resolveAuthorSkillForCurrentUser({
   sourceConfigurable,
   options,
   req,
+  use,
 }: {
   skillName: string;
   mergedConfigurable: Record<string, unknown>;
   sourceConfigurable?: Record<string, unknown>;
   options: ToolExecuteOptions;
   req?: ServerRequest;
+  use: SkillUse;
 }): Promise<AuthoringSkill | null> {
   if (!req || !options.getAuthorSkillByName) {
     return null;
@@ -2977,9 +3051,19 @@ async function resolveAuthorSkillForCurrentUser({
   if (!isSkillKnownToCurrentRun(skillName, mergedConfigurable)) {
     return null;
   }
+  // Recovery must respect the same name reservation as the original lookup.
+  const deployment = options.getDeploymentSkillIdByName?.(skillName);
+  const scope = mergedConfigurable.skillScope as SkillScope | undefined;
+  if (deployment && scope?.ids.includes(deployment)) {
+    return null;
+  }
   const skill = await options.getAuthorSkillByName({ req, name: skillName });
   const authoredId = getAuthoredSkillId(skillName, mergedConfigurable);
   if (!skill || (authoredId != null && skill._id.toString() !== authoredId)) {
+    return null;
+  }
+  /* Before it is remembered, so a refused one is bound to nothing. */
+  if (!(await use.accept(skill))) {
     return null;
   }
   rememberAuthoredSkill([mergedConfigurable, sourceConfigurable], skill, { prime: false });
@@ -3057,6 +3141,39 @@ function isSkillKnownToCurrentRun(
   }
   const activeSkillNames = mergedConfigurable.activeSkillNames;
   return activeSkillNames instanceof Set && activeSkillNames.has(skillName);
+}
+
+/**
+ * The skills this run created: bound to a name as authored and primed, which a recovered one
+ * is not.
+ */
+function madeSkillIds(configurable: Record<string, unknown>): Set<string> {
+  const authored = (configurable.authoredSkillIdsByName ?? {}) as Record<string, string>;
+  const primed = new Set(
+    Object.values((configurable.skillPrimedIdsByName ?? {}) as Record<string, string>),
+  );
+  return new Set(Object.values(authored).filter((id) => primed.has(id)));
+}
+
+/** The use check for one tool call. */
+function startSkillUse(
+  configurable: Record<string, unknown>,
+  options: ToolExecuteOptions,
+  req?: ServerRequest,
+): SkillUse {
+  const scope = configurable.skillScope as SkillScope | undefined;
+  return (
+    options.checkSkillUse?.({
+      req,
+      scopes: scope && [scope],
+      made: madeSkillIds(configurable),
+    }) ?? { user: async () => null, accept: async () => false }
+  );
+}
+
+/** One answer for a skill that is not there and one the user may not use. */
+function skillRefusal(name: string): string {
+  return `Skill "${name}" not found or not accessible`;
 }
 
 function hiddenSkillAuthoringDenied(
@@ -3346,6 +3463,7 @@ async function ensureCanEditSkill(
   options: ToolExecuteOptions,
   req: ServerRequest | undefined,
   skillId: Types.ObjectId | string,
+  use: SkillUse,
 ): Promise<ToolExecuteResult | null> {
   if (!req) {
     return errorResult(tc, 'Skill file editing is not configured for this request.');
@@ -3353,7 +3471,8 @@ async function ensureCanEditSkill(
   if (!options.canEditSkill) {
     return errorResult(tc, 'Skill file editing is not configured.');
   }
-  const allowed = await options.canEditSkill({ req, skillId });
+  const user = await use.user();
+  const allowed = user != null && (await options.canEditSkill({ req, skillId, user }));
   return allowed ? null : errorResult(tc, 'Insufficient permissions to edit this skill.');
 }
 
@@ -3361,6 +3480,7 @@ async function ensureCanCreateSkill(
   tc: ToolCallRequest,
   options: ToolExecuteOptions,
   req: ServerRequest | undefined,
+  use: SkillUse,
 ): Promise<ToolExecuteResult | null> {
   if (!req) {
     return errorResult(tc, 'Skill creation is not configured for this request.');
@@ -3368,7 +3488,8 @@ async function ensureCanCreateSkill(
   if (!options.canCreateSkill) {
     return errorResult(tc, 'Skill creation is not configured.');
   }
-  const allowed = await options.canCreateSkill({ req });
+  const user = await use.user();
+  const allowed = user != null && (await options.canCreateSkill({ req, user }));
   return allowed ? null : errorResult(tc, 'Insufficient permissions to create skills.');
 }
 
@@ -3396,7 +3517,7 @@ async function loadSkillFileTextForAuthoring({
     return { status: 'error', message: 'Skill file reading is not configured.' };
   }
 
-  const file = await getSkillFileByPath(skill._id, relativePath);
+  const file = await getSkillFileByPath(skill._id, relativePath, skill.version);
   if (!file) {
     return { status: 'missing' };
   }
@@ -3515,7 +3636,7 @@ async function inspectBundledSkillFileForCreate({
     return { status: 'error', message: 'Skill file reading is not configured.' };
   }
 
-  const file = await getSkillFileByPath(skill._id, relativePath);
+  const file = await getSkillFileByPath(skill._id, relativePath, skill.version);
   if (!file) {
     return { status: 'missing' };
   }
@@ -3561,7 +3682,7 @@ async function ensureBundledSkillVersionCurrent({
 
   const current = await options.getSkillByName(skill.name, [skill._id], {});
   if (!current) {
-    return errorResult(tc, `Skill "${skill.name}" not found or not accessible.`);
+    return errorResult(tc, skillRefusal(skill.name));
   }
   if (current.version !== skill.version) {
     return errorResult(
@@ -3582,10 +3703,12 @@ async function writeSkillMd({
   skillName,
   content,
   signal,
+  use,
 }: {
   tc: ToolCallRequest;
   options: ToolExecuteOptions;
   req?: ServerRequest;
+  use: SkillUse;
   mergedConfigurable: Record<string, unknown>;
   sourceConfigurable?: Record<string, unknown>;
   skill: AuthoringSkill | null;
@@ -3622,11 +3745,14 @@ async function writeSkillMd({
   }
 
   if (!skill) {
+    if (options.getDeploymentSkillIdByName?.(skillName) != null) {
+      return errorResult(tc, skillRefusal(skillName));
+    }
     const created = authorizeSkillWrite({ req, toolCallId: tc.id, name: skillName, skill: null });
     if (!created.ok) {
       return errorResult(tc, created.error);
     }
-    const createDenied = await ensureCanCreateSkill(tc, options, req);
+    const createDenied = await ensureCanCreateSkill(tc, options, req, use);
     if (createDenied) {
       return createDenied;
     }
@@ -3709,7 +3835,7 @@ async function writeSkillMd({
     );
   }
 
-  const editDenied = await ensureCanEditSkill(tc, options, req, skill._id);
+  const editDenied = await ensureCanEditSkill(tc, options, req, skill._id, use);
   if (editDenied) {
     return editDenied;
   }
@@ -3834,7 +3960,7 @@ async function writeSkillMd({
       },
     );
     if ('gone' in stored) {
-      return errorResult(tc, `Skill "${skillName}" not found or not accessible.`);
+      return errorResult(tc, skillRefusal(skillName));
     }
     if ('full' in stored) {
       return errorResult(
@@ -3931,7 +4057,7 @@ async function writeSkillMd({
     );
   }
   if (result.status === 'not_found') {
-    return errorResult(tc, `Skill "${skillName}" not found or not accessible.`);
+    return errorResult(tc, skillRefusal(skillName));
   }
 
   if (reviewed) {
@@ -3976,10 +4102,12 @@ async function writeBundledSkillFile({
   fileId,
   created,
   signal,
+  use,
 }: {
   tc: ToolCallRequest;
   options: ToolExecuteOptions;
   req?: ServerRequest;
+  use: SkillUse;
   skill: AuthoringSkill;
   relativePath: string;
   displayPath: string;
@@ -3989,7 +4117,7 @@ async function writeBundledSkillFile({
   created: boolean;
   signal?: AbortSignal;
 }): AuthoringResult {
-  const editDenied = await ensureCanEditSkill(tc, options, req, skill._id);
+  const editDenied = await ensureCanEditSkill(tc, options, req, skill._id, use);
   if (editDenied) {
     return editDenied;
   }
@@ -4655,7 +4783,8 @@ async function handleCreateFileCall(
     return errorResult(tc, 'Skill file authoring is not available for this agent.');
   }
 
-  let skill = await resolveSkillForAuthoring(parsed.skillName, mergedConfigurable, options);
+  const use = startSkillUse(mergedConfigurable, options, req);
+  let skill = await resolveSkillForAuthoring(parsed.skillName, mergedConfigurable, options, use);
   if (!skill) {
     skill = await resolveAuthorSkillForCurrentUser({
       skillName: parsed.skillName,
@@ -4663,6 +4792,7 @@ async function handleCreateFileCall(
       sourceConfigurable,
       options,
       req,
+      use,
     });
   }
   const hiddenDenied = hiddenSkillAuthoringDenied(tc, skill, parsed.skillName, mergedConfigurable);
@@ -4680,6 +4810,7 @@ async function handleCreateFileCall(
       tc,
       options,
       req,
+      use,
       mergedConfigurable,
       sourceConfigurable,
       skill,
@@ -4690,7 +4821,7 @@ async function handleCreateFileCall(
   }
 
   if (!skill) {
-    return errorResult(tc, `Skill "${parsed.skillName}" not found or not accessible.`);
+    return errorResult(tc, skillRefusal(parsed.skillName));
   }
 
   const current = await inspectBundledSkillFileForCreate({
@@ -4709,6 +4840,7 @@ async function handleCreateFileCall(
     tc,
     options,
     req,
+    use,
     skill,
     relativePath: parsed.relativePath,
     displayPath: parsed.displayPath,
@@ -4775,17 +4907,19 @@ async function handleEditFileCall(
     return errorResult(tc, 'Skill file authoring is not available for this agent.');
   }
 
-  let skill = await resolveSkillForAuthoring(parsed.skillName, mergedConfigurable, options);
+  const use = startSkillUse(mergedConfigurable, options, req);
+  let skill = await resolveSkillForAuthoring(parsed.skillName, mergedConfigurable, options, use);
   if (!skill) {
     skill = await resolveAuthorSkillForCurrentUser({
       skillName: parsed.skillName,
       mergedConfigurable,
       options,
       req,
+      use,
     });
   }
   if (!skill) {
-    return errorResult(tc, `Skill "${parsed.skillName}" not found or not accessible.`);
+    return errorResult(tc, skillRefusal(parsed.skillName));
   }
   const hiddenDenied = hiddenSkillAuthoringDenied(tc, skill, parsed.skillName, mergedConfigurable);
   if (hiddenDenied) {
@@ -4830,6 +4964,7 @@ async function handleEditFileCall(
       tc,
       options,
       req,
+      use,
       mergedConfigurable,
       skill,
       skillName: parsed.skillName,
@@ -4851,6 +4986,7 @@ async function handleEditFileCall(
     tc,
     options,
     req,
+    use,
     skill,
     relativePath: parsed.relativePath,
     displayPath: parsed.displayPath,
@@ -5016,6 +5152,7 @@ async function handleReadFileCall(
     primedIdString = skillPrimedIdsByName[skillName];
     isPrimedThisTurn = isSkillPrimedForAuthoring(skillName, mergedConfigurable);
   };
+  const use = startSkillUse(mergedConfigurable, options, req);
   let recoveredAuthorSkill: AuthoringSkill | null | undefined;
   const recoverAuthorSkill = async () => {
     if (recoveredAuthorSkill !== undefined) {
@@ -5026,6 +5163,7 @@ async function handleReadFileCall(
       mergedConfigurable,
       options,
       req,
+      use,
     });
     refreshSkillReadScope();
     return recoveredAuthorSkill;
@@ -5075,53 +5213,6 @@ async function handleReadFileCall(
     };
   }
 
-  /**
-   * Read the primed-skills map BEFORE the `activeSkillNames` shortcut.
-   *
-   * `activeSkillNames` is the catalog-visible set after the
-   * `SKILL_CATALOG_LIMIT` cap and the active-state filter run in
-   * `injectSkillCatalog`. Manual ($-popover) primes and always-apply
-   * primes are intentionally resolved off the wider `accessibleSkillIds`
-   * ACL set BEFORE catalog injection — see `resolveManualSkills` for
-   * why a skill outside the catalog cap can still be authorized for
-   * direct manual invocation. So a primed skill name may legitimately
-   * be absent from `activeSkillNames`. Treat any name in
-   * `skillPrimedIdsByName` as "known" for the gate below; otherwise the
-   * shortcut would misroute `read_file("primed-skill/references/foo.md")`
-   * to the sandbox even though the primed skill is in scope.
-   */
-  /**
-   * Skills are in scope, but the first segment isn't a name we know.
-   * Use the catalog-derived `activeSkillNames` Set (no DB read) to detect
-   * this and fall through to the sandbox so the model doesn't have to
-   * eat a wasted `read_file` error before retrying with `bash_tool`.
-   * Primed names bypass this shortcut even when absent from the catalog
-   * (see comment on `skillPrimedIdsByName` above).
-   */
-  const activeSkillNames = mergedConfigurable?.activeSkillNames as Set<string> | undefined;
-  if (activeSkillNames && !activeSkillNames.has(skillName) && !isPrimedThisTurn) {
-    const recovered = await recoverAuthorSkill();
-    if (!recovered) {
-      if (codeEnvAvailable && !explicitSkillNamespace) {
-        return handleSandboxFileFallback(
-          tc,
-          args.path,
-          options,
-          req,
-          codeExecutionContext,
-          onSandboxReadSuccess,
-          signal,
-        );
-      }
-      return {
-        toolCallId: tc.id,
-        status: 'error',
-        content: '',
-        errorMessage: `Skill "${skillName}" not found or not accessible`,
-      };
-    }
-  }
-
   if (!getSkillByName) {
     return {
       toolCallId: tc.id,
@@ -5145,17 +5236,30 @@ async function handleReadFileCall(
   const lookupAccessibleIds = pinnedIdString ? [new Types.ObjectId(pinnedIdString)] : accessibleIds;
   const lookupOptions: { preferUserInvocable?: boolean; preferModelInvocable?: boolean } =
     pinnedIdString ? {} : { preferModelInvocable: true };
-  let skill = await getSkillByName(skillName, lookupAccessibleIds, lookupOptions);
+  const skill =
+    (await getSkillByName(skillName, lookupAccessibleIds, {
+      ...lookupOptions,
+      accept: use.accept,
+    })) ?? (await recoverAuthorSkill());
   if (!skill) {
-    skill = await recoverAuthorSkill();
-    if (!skill) {
-      return {
-        toolCallId: tc.id,
-        status: 'error',
-        content: '',
-        errorMessage: `Skill "${skillName}" not found or not accessible`,
-      };
+    /* Not there and not usable read alike: without the prefix it may be a sandbox path. */
+    if (codeEnvAvailable && !explicitSkillNamespace) {
+      return handleSandboxFileFallback(
+        tc,
+        args.path,
+        options,
+        req,
+        codeExecutionContext,
+        onSandboxReadSuccess,
+        signal,
+      );
     }
+    return {
+      toolCallId: tc.id,
+      status: 'error',
+      content: '',
+      errorMessage: skillRefusal(skillName),
+    };
   }
 
   /**
@@ -5233,7 +5337,7 @@ async function handleReadFileCall(
     };
   }
 
-  const file = await getSkillFileByPath(skill._id, relativePath);
+  const file = await getSkillFileByPath(skill._id, relativePath, skill.version);
   if (!file) {
     return {
       toolCallId: tc.id,
@@ -5512,18 +5616,18 @@ async function handleSkillToolCall(
   const lookupAccessibleIds = authoredIdString
     ? [new Types.ObjectId(authoredIdString)]
     : accessibleIds;
-  const skill = await getSkillByName(
-    args.skillName,
-    lookupAccessibleIds,
-    authoredIdString ? {} : { preferModelInvocable: true },
-  );
+  const use = startSkillUse(mergedConfigurable, options, req);
+  const skill = await getSkillByName(args.skillName, lookupAccessibleIds, {
+    ...(!authoredIdString && { preferModelInvocable: true }),
+    accept: use.accept,
+  });
 
   if (!skill) {
     return {
       toolCallId: tc.id,
       status: 'error',
       content: '',
-      errorMessage: `Skill "${args.skillName}" not found or not accessible`,
+      errorMessage: skillRefusal(args.skillName),
     };
   }
 
@@ -5545,8 +5649,9 @@ async function handleSkillToolCall(
   }
 
   let body = skill.body;
-  if (args.args) {
-    body = body.replace(/\$ARGUMENTS/g, args.args);
+  const input = args.args;
+  if (input) {
+    body = body.replace(/\$ARGUMENTS/g, () => input);
   }
   const filtered = filteredSkillResult(tc, req, {
     name: skill.name,
@@ -5609,7 +5714,7 @@ async function handleSkillToolCall(
       signal?.throwIfAborted();
       const skillFiles = selectCodeEnvSkillFiles(
         skill,
-        await listSkillFiles(skill._id),
+        await listSkillFiles(skill._id, skill.version),
         req.config,
       );
       signal?.throwIfAborted();
@@ -5914,6 +6019,40 @@ function createSkillFilesHandoff(
   };
 }
 
+/** Inline images are only saved on a live poll. A receipt can outlive that
+ * process and must never promise the viewer received the pending attachment. */
+function hasPendingImage(name: string, artifact: unknown): boolean {
+  if (!artifact || typeof artifact !== 'object' || isModelOnlyArtifact(artifact)) return false;
+  const attachments = 'imageAttachments' in artifact ? artifact.imageAttachments : undefined;
+  const content = attachments ?? ('content' in artifact ? artifact.content : undefined);
+  return (
+    Array.isArray(content) &&
+    content.some(
+      (part) =>
+        part?.type === 'image_url' &&
+        !(isMcpImageToolName(name) && isRemoteImageUrl(part.image_url?.url ?? '')),
+    )
+  );
+}
+
+/** Concurrent polls must observe the outcome of the single claimed save. */
+const deliveries = new WeakMap<BackgroundTask, Promise<string | undefined>>();
+
+function imageResult(tc: ToolCallRequest, failure: string, failed: boolean): ToolExecuteResult {
+  if (!failed) return successResult(tc, failure);
+  // The SDK adds its own error prefix and otherwise asks the model to fix the call.
+  return { ...errorResult(tc, failure.slice('Error: '.length)), errorKind: 'environment' };
+}
+
+async function deliverToolOutput(
+  callback: ToolEndCallback,
+  data: ToolEndCallbackData,
+  metadata: ToolEndCallbackMetadata,
+): Promise<string | undefined> {
+  await callback(data, metadata);
+  return data.imageSaveError;
+}
+
 function getToolFailureFeedback(content: ToolExecuteResult['content']): string {
   if (typeof content === 'string') return content;
   const messages: string[] = [];
@@ -5951,6 +6090,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
     subagentTasks,
     runFiles,
     ordinaryToolCancellation = false,
+    backgroundEndsWithRun = false,
     backgroundCompletionResultMaxChars = AGENT_BACKGROUND_COMPLETION_RESULT_MAX_CHARS_DEFAULT,
     provisionFiles,
   } = handlerOptions;
@@ -5959,7 +6099,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
   const callTrack: CallTrack = { endings: new Map(), usage: handlerOptions.turnUsage };
 
   const handler: EventHandler = {
-    handle: async (_event: string, data: ToolExecuteBatchRequest) => {
+    handle: async (_event: string, data: CodeToolBatch) => {
       const {
         toolCalls,
         agentId,
@@ -5970,6 +6110,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
         reject,
       } = data;
       const onResultAdmissionStart = (data as InterruptibleToolBatchRequest).onResultAdmissionStart;
+      const { mayAsk } = data as AskingToolBatchRequest;
       const executionContext = (
         data as ToolExecuteBatchRequest & { executionContext?: SubagentExecutionContext }
       ).executionContext;
@@ -6066,19 +6207,32 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
             calls.know(loadTools.given?.(toolNames, agentId, executionContext) ?? []);
 
             const runFileSharingActive = runFiles?.isActive() === true;
-            if (runFileSharingActive) {
-              if (!agentId) throw new Error('Shared-file tools require an executing agent.');
-              await runFiles!.prepareTools(
-                agentId,
-                executionContext,
-                runSignal ?? new AbortController().signal,
-                toolNames.some(isFileResourceToolName) ? 'refresh' : 'snapshot',
+            const files = createToolPreparation(runSignal);
+            const refuseBatch = (unavailable: ReadonlyMap<string, string>) => {
+              resolve(
+                toolCalls.map((tc) =>
+                  reportResult(
+                    preloadedNameBlocks.get(tc) ??
+                      errorResult(
+                        tc,
+                        unavailable.get(tc.name) ??
+                          'The required files could not be prepared. This tool was not run.',
+                      ),
+                  ),
+                ),
               );
-            }
-            /** Calls whose files did not arrive, with what the model is told instead. */
-            const unavailableFileNotes = new Map<ToolCallRequest, string>();
+            };
             let provisionedCodeFiles: CodeEnvFile[] | void = undefined;
             try {
+              if (runFileSharingActive) {
+                if (!agentId) throw new RunFileAccessError('Missing executing agent');
+                await runFiles!.prepareTools(
+                  agentId,
+                  executionContext,
+                  runSignal ?? new AbortController().signal,
+                  toolNames.some(isFileResourceToolName) ? 'refresh' : 'snapshot',
+                );
+              }
               provisionedCodeFiles = await provisionFiles?.(
                 toolNames,
                 agentId,
@@ -6086,62 +6240,94 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                 executionContext,
               );
             } catch (error) {
-              if (!(error instanceof FilesUnavailableError)) {
-                throw error;
-              }
               runSignal?.throwIfAborted();
-              provisionedCodeFiles = error.files;
-              for (const tc of allowedToolCalls) {
-                const note = readsSkillFile(tc) ? undefined : error.noteFor(tc.name);
-                if (note != null) {
-                  unavailableFileNotes.set(tc, note);
-                }
+              if (error instanceof RunFileAccessError) {
+                files.refuse(toolNames, error, 'The executing agent could not be verified.');
+                refuseBatch(files.unavailable);
+                return;
               }
-              allowedToolCalls = allowedToolCalls.filter((tc) => !unavailableFileNotes.has(tc));
+              if (error instanceof FilesUnavailableError) {
+                provisionedCodeFiles = error.files;
+                for (const name of toolNames) {
+                  const note = error.noteFor(name);
+                  if (note != null) files.unavailable.set(name, note);
+                }
+              } else {
+                files.refuse(
+                  toolNames.filter(
+                    (name) => isFileResourceToolName(name) || isRunFileCodeTool(name),
+                  ),
+                  error,
+                  error instanceof RunFileExpiredError
+                    ? 'The shared files expired. Attach them to a new turn.'
+                    : 'The required files could not be prepared.',
+                );
+              }
             }
-            const codeProvisionNotice = getProvisionedCodeFileNotice(provisionedCodeFiles);
-            const withCodeProvisionNotice = (
+            // Keep potential skill calls until loadTools supplies the agent's startup flag.
+            allowedToolCalls = allowedToolCalls.filter(
+              (tc) => !files.unavailable.has(tc.name) || canUseSkillStorage(tc, true),
+            );
+            const fileNoticeFor = (tc: ToolCallRequest): string | undefined =>
+              runSignal?.aborted === true
+                ? undefined
+                : getProvisionedFileNotice(provisionedCodeFiles, tc.name);
+            const withFileNotice = (
               tc: ToolCallRequest,
               result: ToolExecuteResult,
             ): ToolExecuteResult => {
-              if (
-                !codeProvisionNotice ||
-                !isCodeFileToolName(tc.name) ||
-                runSignal?.aborted === true
-              ) {
+              const notice = fileNoticeFor(tc);
+              if (!notice) {
                 return result;
               }
-              return appendCodeProvisionNotice(result, codeProvisionNotice);
+              return appendFileNotice(result, notice);
             };
-            const withCodeProvisionNoticeText = (tc: ToolCallRequest, text: string): string => {
-              if (
-                !codeProvisionNotice ||
-                !isCodeFileToolName(tc.name) ||
-                runSignal?.aborted === true
-              ) {
+            const withFileNoticeText = (tc: ToolCallRequest, text: string): string => {
+              const notice = fileNoticeFor(tc);
+              if (!notice) {
                 return text;
               }
-              return text ? `${text}\n\n${codeProvisionNotice}` : codeProvisionNotice;
+              return text ? `${text}\n\n${notice}` : notice;
             };
-            const withCodeProvisionNoticeContent = <T>(tc: ToolCallRequest, content: T): T => {
-              if (
-                !codeProvisionNotice ||
-                !isCodeFileToolName(tc.name) ||
-                runSignal?.aborted === true
-              ) {
+            const withFileNoticeContent = <T>(tc: ToolCallRequest, content: T): T => {
+              const notice = fileNoticeFor(tc);
+              if (!notice) {
                 return content;
               }
               if (typeof content === 'string') {
-                return (
-                  content ? `${content}\n\n${codeProvisionNotice}` : codeProvisionNotice
-                ) as T;
+                return (content ? `${content}\n\n${notice}` : notice) as T;
               }
               if (Array.isArray(content)) {
-                return [...content, { type: 'text', text: codeProvisionNotice }] as T;
+                return [...content, { type: 'text', text: notice }] as T;
               }
               return content;
             };
 
+            const requested = files.unavailable.size
+              ? [...new Set(allowedToolCalls.map((tc) => tc.name))]
+              : toolNames;
+            // Partial provisioning notes can contain filenames. Load the output filter even
+            // when no calls remain, and never return those notes without it.
+            if (requested.length === 0 && provisionedCodeFiles == null) {
+              refuseBatch(files.unavailable);
+              return;
+            }
+            const batch = createToolPreparation(runSignal);
+            const loaded = await batch.prepare(requested, () =>
+              loadTools(
+                requested,
+                agentId,
+                sourceConfigurable,
+                callerCapabilityProjection,
+                runSignal,
+                executionContext,
+              ),
+            );
+            if (!loaded) {
+              // No trusted agent context. Even host tools and stored skills must stay blocked.
+              refuseBatch(batch.unavailable);
+              return;
+            }
             const {
               loadedTools,
               mcpSignIns,
@@ -6149,14 +6335,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
               refused,
               unavailable,
               configurable: toolConfigurable,
-            } = await loadTools(
-              toolNames,
-              agentId,
-              sourceConfigurable,
-              callerCapabilityProjection,
-              runSignal,
-              executionContext,
-            );
+            } = loaded;
             /* Answered here, before the executor's own tools (`skill`, `read_file`, the file
              * tools) would run one of them without looking it up. */
             if (refused != null) {
@@ -6171,13 +6350,16 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                 `[ON_TOOL_EXECUTE] Tools not given to agent ${agentId ?? 'unknown'} (${TOOL_NOT_SELECTED}): ${[...refused].map((name) => `"${name}"`).join(', ')}`,
               );
             }
-            if (unavailable != null) {
+            const storedSkill = (tc: ToolCallRequest) =>
+              canUseSkillStorage(tc, toolConfigurable?.codeEnvAvailable === false);
+            if (unavailable != null || files.unavailable.size > 0) {
               allowedToolCalls = allowedToolCalls.filter((tc) => {
-                const message = unavailable.get(tc.name);
-                if (message == null || (SKILL_FILE_TOOLS.has(tc.name) && readsSkillFile(tc))) {
+                const message = unavailable?.get(tc.name);
+                if ((message == null && !files.unavailable.has(tc.name)) || storedSkill(tc)) {
                   return true;
                 }
-                preloadedNameBlocks.set(tc, errorResult(tc, message));
+                // Provisioning notes still go through the output filter below.
+                if (message != null) preloadedNameBlocks.set(tc, errorResult(tc, message));
                 return false;
               });
             }
@@ -6241,10 +6423,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       (await options.canEditSkill({ req, skillId: skill._id }));
                     if (!allowed || !skill) {
                       for (const tc of requestedSkills.get(binding.name) ?? []) {
-                        preloadedNameBlocks.set(
-                          tc,
-                          errorResult(tc, `Skill "${binding.name}" not found or not accessible.`),
-                        );
+                        preloadedNameBlocks.set(tc, errorResult(tc, skillRefusal(binding.name)));
                       }
                       return;
                     }
@@ -6333,7 +6512,11 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                 )
                   continue;
                 if (!runtimeSessionHint || codeExecutionContext?.environmentType === 'attached') {
-                  throw new Error('This child execution has no isolated file workspace.');
+                  if (!storedSkill(tc)) {
+                    const reason = 'This child execution has no isolated file workspace.';
+                    files.refuse([tc.name], new Error(reason), reason);
+                  }
+                  continue;
                 }
                 // SDK tool configs may still carry a parent's runtime hint. The
                 // host prepared this partition using the authorized child identity.
@@ -7200,10 +7383,14 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                      *  artifactPromises are already awaited and the stream is
                      *  closed, so that push would be silently dropped. The poll
                      *  turn delivers it live in `check_background_task`. */
+                    const pendingImage =
+                      !harvestEnabled && hasPendingImage(tc.name, result.artifact);
                     if (
                       !(await persistDetachedTerminal({
                         status: 'succeeded',
-                        result: content,
+                        result: pendingImage
+                          ? withImageNotice(ImageDelivery.pending, tc.name, content)
+                          : content,
                       }))
                     ) {
                       return;
@@ -7246,11 +7433,32 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       task.id,
                       { content, artifact: result.artifact, harvestStarted: harvestEnabled },
                     );
+                    // The registry can drop an image that exceeds its per-task or
+                    // aggregate memory budget before the poll gets a chance to save it.
+                    if (pendingImage && task.artifact == null) {
+                      const failure = imageSaveFailure();
+                      deliveries.set(task, Promise.resolve(failure));
+                      backgroundTaskRegistry.blockArtifact(
+                        backgroundUserId,
+                        backgroundConversationId,
+                        task.id,
+                        failure,
+                        { keepResult: isMcpImageToolName(tc.name) },
+                      );
+                      await persistSettledBackgroundResult({
+                        output: withImageNotice(failure, tc.name, storedContent),
+                        status: 'error',
+                      });
+                      await wakeDetachedActor();
+                      return;
+                    }
                     await persistSettledBackgroundResult({
                       /** Use the registry's canonical bounded serialization so
                        * structured content cannot leave the durable card on its
                        * synthetic running handle. */
-                      output: storedContent,
+                      output: pendingImage
+                        ? withImageNotice(ImageDelivery.pending, tc.name, storedContent)
+                        : storedContent,
                       artifact: result.artifact,
                       status: 'completed',
                     });
@@ -7296,7 +7504,15 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       });
                     }
                     const deliveredError = toBackgroundToolFailure(tc.name, neutralizedError);
-                    const registryError = isCodeCall ? deliveredError : neutralizedError;
+                    /** Only a check in this run reads it. A turn that reports the result later has
+                     *  nobody who follows it, so the usual text is right there. */
+                    const advice =
+                      mayAsk && neutralizedError === message
+                        ? getBackgroundAdvice(toolError)
+                        : undefined;
+                    const registryError = isCodeCall
+                      ? deliveredError
+                      : (advice ?? neutralizedError);
                     /** Only an owner-authorized request is cancellation evidence.
                      * Providers and timeout controllers also use AbortError, so
                      * classifying by error shape would turn failures into a false
@@ -7428,6 +7644,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                 content: buildBackgroundHandleContent(task, {
                   completionWakeup: completionPreregistered,
                   liveArtifactPollRequired,
+                  endsWithRun: backgroundEndsWithRun,
                 }),
               };
             };
@@ -7454,8 +7671,8 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                 if (filteredName != null) {
                   return reportResult(filteredName);
                 }
-                const unavailableFileNote = unavailableFileNotes.get(tc);
-                if (unavailableFileNote != null) {
+                const unavailableFileNote = files.unavailable.get(tc.name);
+                if (unavailableFileNote != null && !storedSkill(tc)) {
                   const unavailable = errorResult(tc, unavailableFileNote);
                   return reportResult(
                     filteredToolOutputResult(
@@ -7493,6 +7710,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                         recoverDeadBackgroundToolClaim: backgroundToolCompletion?.recoverDeadClaim,
                         pendingCompletions: backgroundToolCompletion?.pending,
                         ordinaryToolCancellation,
+                        endsWithRun: backgroundEndsWithRun,
                         maxWaitMs: req?.config?.endpoints?.agents?.backgroundTasks?.maxWaitMs,
                         signal: runSignal,
                         shutdownSignal: getShutdownSignal(),
@@ -7553,6 +7771,27 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       toolEndCallback != null ||
                       isCodeSessionAwareToolCall(pendingTask.toolName, mergedConfigurable),
                   });
+                  const task =
+                    taskSnapshot &&
+                    backgroundTaskRegistry.get(
+                      backgroundUserId,
+                      backgroundConversationId,
+                      taskSnapshot.id,
+                    );
+                  // Only attach the text inspected by this poll's output filter.
+                  const failedImage = (notice: string) => {
+                    const content = taskSnapshot
+                      ? withImageNotice(notice, taskSnapshot.toolName, taskSnapshot.result)
+                      : notice;
+                    return reportResult(successResult(tc, content));
+                  };
+                  if (task && !pending) {
+                    const saving = deliveries.get(task);
+                    if (saving) {
+                      const failure = await saving;
+                      if (failure) return failedImage(failure);
+                    }
+                  }
                   if (pending) {
                     const isCodeTask = isCodeSessionAwareToolCall(
                       pending.toolName,
@@ -7567,7 +7806,8 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                     if (toolEndCallback && !(isCodeTask && pending.harvestStarted === true)) {
                       try {
                         onResultAdmissionStart?.(tc.id);
-                        await toolEndCallback(
+                        const saving = deliverToolOutput(
+                          toolEndCallback,
                           {
                             input: tc.args,
                             backgroundDelivery: true,
@@ -7584,6 +7824,22 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                             stepId: tc.stepId,
                           } as ToolEndCallbackMetadata,
                         );
+                        if (task)
+                          deliveries.set(
+                            task,
+                            saving.catch(() => undefined),
+                          );
+                        const failure = await saving;
+                        if (failure) {
+                          backgroundTaskRegistry.blockArtifact(
+                            backgroundUserId,
+                            backgroundConversationId,
+                            pending.taskId,
+                            failure,
+                            { keepResult: isMcpImageToolName(pending.toolName) },
+                          );
+                          return failedImage(failure);
+                        }
                       } catch (callbackError) {
                         if (isContentFilterError(callbackError)) {
                           backgroundTaskRegistry.blockArtifact(
@@ -7607,11 +7863,8 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                             }),
                           });
                         }
-                        /** Only synchronous callback throws land here (e.g. a
-                         *  malformed artifact shape); the callback's downstream
-                         *  persistence is fire-and-forget, so a storage failure
-                         *  is at-most-once — the same semantics as a foreground
-                         *  artifact. */
+                        /** Restore on callback exceptions. An image save failure
+                         *  above is terminal and does not repeat the action. */
                         restoreBackgroundArtifact({
                           userId: backgroundUserId,
                           conversationId: backgroundConversationId,
@@ -7756,12 +8009,13 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                   isBackgroundRequested(tc.args) &&
                   !toolRequiresEphemeralConnection(toolMap.get(tc.name)) &&
                   /** Code tools depend on the completion-time harvest to anchor
-                   *  results; hosts that don't wire the persister (OpenAI-compat
-                   *  and Responses controllers) downgrade code calls to
-                   *  foreground rather than losing generated files. */
+                   *  results. A host that neither wires the persister nor waits for
+                   *  its background calls downgrades code calls to foreground
+                   *  rather than losing generated files. */
                   !(
                     isCodeSessionAwareToolCall(tc.name, mergedConfigurable) &&
-                    persistBackgroundCodeResult == null
+                    persistBackgroundCodeResult == null &&
+                    !backgroundEndsWithRun
                   )
                 ) {
                   if (runSignal?.reason instanceof SteerToolInterrupt) {
@@ -7772,7 +8026,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                     () => dispatchBackgroundToolCall(tc),
                     'tool',
                   );
-                  const noticedBackground = withCodeProvisionNotice(tc, backgroundResult);
+                  const noticedBackground = withFileNotice(tc, backgroundResult);
                   if (noticedBackground !== backgroundResult) {
                     const filteredBackground = filteredToolOutputResult(tc, backgroundReq, {
                       content: noticedBackground.content,
@@ -7942,7 +8196,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                         return errorResult(tc, modelBoundContentFilterErrorMessage(toolError.body));
                       }
                       const { message, logContext } = getSafeToolError(toolError);
-                      const noticedMessage = withCodeProvisionNoticeText(tc, message);
+                      const noticedMessage = withFileNoticeText(tc, message);
                       const filteredError = filteredToolOutputResult(tc, req, {
                         errorMessage: noticedMessage,
                         upstreamBody:
@@ -7977,7 +8231,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                     if (runSignal?.reason instanceof SteerToolInterrupt) {
                       return interruptedToolResult(tc.id);
                     }
-                    const noticedHandlerResult = withCodeProvisionNotice(tc, handlerResult);
+                    const noticedHandlerResult = withFileNotice(tc, handlerResult);
                     const filteredOutput = filteredToolOutputResult(tc, req, {
                       content: noticedHandlerResult.content,
                       artifact: noticedHandlerResult.artifact,
@@ -8015,7 +8269,8 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                     if (toolEndCallback && noticedHandlerResult.artifact) {
                       try {
                         onResultAdmissionStart?.(tc.id);
-                        await toolEndCallback(
+                        const failure = await deliverToolOutput(
+                          toolEndCallback,
                           {
                             input: tc.args,
                             output: {
@@ -8038,6 +8293,8 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                             codeExecutionContext,
                           },
                         );
+                        if (failure)
+                          return imageResult(tc, failure, noticedHandlerResult.status === 'error');
                       } catch (callbackError) {
                         if (callbackError instanceof ContentFilterError) {
                           logger.warn(
@@ -8189,11 +8446,8 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                          * must not put their values on the wire. */
                         const ptcReq = mergedConfigurable?.req as ServerRequest | undefined;
                         const ptcArgumentPii = ptcReq?.config?.filters?.toolArguments?.pii;
-                        toolCallConfig.toolMap = instrumentPtcToolMap({
-                          toolMap: eligiblePtcToolMap,
+                        const trace: PtcTraceParams = {
                           toolCallId: tc.id,
-                          telemetry: toolTelemetryIdentity(tc, 'programmatic'),
-                          signal: runSignal,
                           runId: (metadata as Record<string, unknown>)?.run_id as
                             | string
                             | undefined,
@@ -8209,7 +8463,19 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                               emitPtcProgress?.(event);
                             }
                           },
+                        };
+                        toolCallConfig.toolMap = instrumentPtcToolMap({
+                          ...trace,
+                          toolMap: eligiblePtcToolMap,
+                          telemetry: toolTelemetryIdentity(tc, 'programmatic'),
+                          signal: runSignal,
                         });
+                        if (data.codeRules) {
+                          toolCallConfig.hookContext = {
+                            ...data.codeRules(tc.id),
+                            onDenied: traceRefusedPtcCalls(trace),
+                          };
+                        }
                       }
                     }
 
@@ -8228,13 +8494,32 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       stripIntentForInvoke(foregroundArgs, tool),
                       tool,
                     );
-                    const filtered = filteredToolArgumentsResult(
-                      tc,
-                      mergedConfigurable?.req as ServerRequest | undefined,
-                      normalizedArgs,
-                    );
+                    const toolReq = mergedConfigurable?.req as ServerRequest | undefined;
+                    const takesQuestions = mayAsk && isMCPTool(tool);
+                    const reply = takesQuestions
+                      ? (tc.inputResponse as MCPQuestionReply | undefined)
+                      : undefined;
+                    const filtered =
+                      filteredToolArgumentsResult(tc, toolReq, normalizedArgs) ??
+                      (reply && filteredToolArgumentsResult(tc, toolReq, reply.answer));
                     if (filtered != null) {
+                      dropKeptCall(reply?.state, options.keptCalls);
                       return filtered;
+                    }
+                    if (takesQuestions) {
+                      const config = toolReq?.config;
+                      const question: MCPQuestionAccess = {
+                        reply,
+                        keep: createKeepAccess(config?.mcpSettings, {
+                          agentId,
+                          callId: tc.id,
+                          signal: hostRunSignal,
+                          resourceType: options.agentResourceType,
+                          round: tc.inputResponse?.round,
+                          pauseMs: getApprovalTtlMs(config?.endpoints?.agents?.checkpointer),
+                        }),
+                      };
+                      toolCallConfig.question = question;
                     }
                     calls.start(tc.id);
                     const progress =
@@ -8296,7 +8581,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       typeof result.content === 'string'
                         ? cleanCodeToolOutput(result.content)
                         : result.content;
-                    const outputContent = withCodeProvisionNoticeContent(tc, cleanedContent);
+                    const outputContent = withFileNoticeContent(tc, cleanedContent);
                     const filteredOutput = filteredToolOutputResult(
                       tc,
                       mergedConfigurable?.req as ServerRequest | undefined,
@@ -8336,7 +8621,8 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
 
                     if (toolEndCallback) {
                       onResultAdmissionStart?.(tc.id);
-                      await toolEndCallback(
+                      const failure = await deliverToolOutput(
+                        toolEndCallback,
                         {
                           input: tc.args,
                           output: {
@@ -8359,6 +8645,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                           codeExecutionContext,
                         },
                       );
+                      if (failure) return imageResult(tc, failure, result.status === 'error');
                     }
 
                     return {
@@ -8389,7 +8676,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                         backgroundControlEnabled,
                       ),
                     );
-                    const noticedMessage = withCodeProvisionNoticeText(tc, message);
+                    const noticedMessage = withFileNoticeText(tc, message);
                     /** A user Stop rejects every in-flight call at once. That is
                      *  the abort working, not a fault, so it is logged at debug.
                      *  An aborted run says the turn is over, not that THIS
@@ -8408,19 +8695,27 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       logger.error(`[ON_TOOL_EXECUTE] Tool ${tc.name} error`, context);
                     };
                     const req = mergedConfigurable?.req as ServerRequest | undefined;
+                    const inputRequired = mayAsk ? toInputRequired(toolError) : undefined;
                     const filteredError = filteredToolOutputResult(tc, req, {
                       errorMessage: noticedMessage,
+                      ...(inputRequired && { content: inputRequired.request }),
                       upstreamBody:
                         toolError instanceof WorkspaceToolHttpError
                           ? toolError.upstreamBody
                           : undefined,
                     });
                     if (filteredError != null) {
+                      dropKeptCall(inputRequired?.state, options.keptCalls);
                       logToolFailure({
                         errorName: logContext.errorName,
                         contentFiltered: true,
                       });
                       return filteredError;
+                    }
+                    if (inputRequired) {
+                      /** The call goes on with the answer and is counted when it ends. */
+                      calls.skip(tc.id);
+                      return { ...toolFailureResult(tc, noticedMessage, toolError), inputRequired };
                     }
                     logToolFailure({
                       ...logContext,
@@ -8434,7 +8729,11 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                 };
 
                 const executeWithFileScope = (sandboxContext?: SandboxSessionContext) =>
-                  runFileSharingActive && usesCodeFiles && runFiles != null && agentId != null
+                  runFileSharingActive &&
+                  usesCodeFiles &&
+                  !storedSkill(tc) &&
+                  runFiles != null &&
+                  agentId != null
                     ? runFiles.withCodeExecution(
                         agentId,
                         executionContext,
@@ -8484,6 +8783,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
   };
   authoredSkills.bind(handler);
   bindCallTrack(handler, callTrack);
+  bindKeptCalls(handler, handlerOptions.keptCalls);
   bindCalculatorLoader(handler, loadTools, (call, req, content) =>
     content === undefined
       ? filteredToolArgumentsResult(call, req, call.args) != null

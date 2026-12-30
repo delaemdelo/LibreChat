@@ -326,6 +326,16 @@ describe('buildTurn', () => {
     expect(turn.fileEffects).toBeUndefined();
   });
 
+  it('sends the files of an edited message without their places in the old one', () => {
+    const files = [{ file_id: 'file-1', filename: 'a.pdf', parts: [1] }];
+    const edited = buildTurn(input({ options: { overrideFiles: files } }));
+    expect(edited.currentMsg.files).toEqual([{ file_id: 'file-1', filename: 'a.pdf' }]);
+
+    const options = { overrideFiles: files, isRegenerate: true };
+    const params = { text: user.text, messageId: user.messageId };
+    expect(buildTurn(input({ params, options })).currentMsg.files).toEqual(files);
+  });
+
   it('regenerates under the user message and replays its files', () => {
     const turn = buildTurn(
       input({
@@ -544,6 +554,38 @@ describe('a turn ask built, as a Chat takes it', () => {
       type: ContentTypes.TOOL_CALL,
       tool_call: { id: 'run', name: 'run' },
     });
+  });
+
+  it('keeps an adopted protected user row when a turn fails after created', () => {
+    const turn = submitted(buildTurn(input()));
+    const adopted: TMessage = {
+      ...turn.submission.userMessage,
+      messageId: 'server-user-1',
+      text: 'Contact [EMAIL_1_turn]',
+      privacyRevision: 'rev-1',
+    };
+    const streamedReply: TMessage = {
+      ...turn.messages[turn.messages.length - 1],
+      messageId: 'server-resp-1',
+      parentMessageId: 'server-user-1',
+      conversationId,
+      content: [{ type: ContentTypes.TEXT, [ContentTypes.TEXT]: 'Partial' }],
+    } as TMessage;
+
+    const failed = failedTurnMessages(
+      turn,
+      [...turn.submission.messages, adopted, streamedReply],
+      new Error('Provider error'),
+    );
+
+    const settledUser = failed?.[failed.length - 2];
+    const settledError = failed?.[failed.length - 1];
+    expect(settledUser).toMatchObject({
+      messageId: 'server-user-1',
+      text: 'Contact [EMAIL_1_turn]',
+      privacyRevision: 'rev-1',
+    });
+    expect(settledError?.parentMessageId).toBe('server-user-1');
   });
 
   it('is a regeneration, or a continuation, of the reply the turn produces', () => {

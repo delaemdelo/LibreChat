@@ -22,8 +22,11 @@ import type { RunFileSessionDeps } from './session';
 import type { RunFileToolContext } from './host';
 import type { ServerRequest } from '~/types';
 import { createRunFileHost, resolveRunFileCodeExecutionContext } from './host';
+import { getProvisionedFileNotice } from '~/files/provision/callback';
 import { createFileProvisionRecovery } from '../../files/operations';
+import { allowSkillUse } from '~/skills/learning.helper';
 import { createToolExecuteHandler } from '../handlers';
+import { RagEmbeddingError } from '~/files/rag/errors';
 import * as sessionModule from './session';
 
 jest.mock('../prewarm', () => ({ markSandboxReady: jest.fn() }));
@@ -385,6 +388,108 @@ async function codeCall(
 
 describe('run file execution host', () => {
   afterEach(() => jest.restoreAllMocks());
+
+  it.each(['unsupported', 'expired', 'timer', 'database', 'provisioning', 'unregistered child'])(
+    'limits file preparation failures to the authorized scope (%s)',
+    async (failure) => {
+      if (failure === 'timer') jest.useFakeTimers();
+      const clock = failure === 'expired' ? jest.spyOn(Date, 'now') : undefined;
+      const h = harness({ inputs: [file('input', { bytes: 2_000_000 })], setup: [] });
+      await h.prepare();
+      if (failure === 'unsupported') {
+        h.req.config!.fileConfig = { endpoints: { openAI: { totalSizeLimit: 1 } } };
+      } else if (failure === 'expired') {
+        const expired = Date.now() + h.req.config!.endpoints!.agents!.fileSharing!.ttlMs + 1;
+        clock!.mockReturnValue(expired);
+      } else if (failure === 'timer') {
+        try {
+          await jest.advanceTimersByTimeAsync(
+            h.req.config!.endpoints!.agents!.fileSharing!.ttlMs + 1,
+          );
+        } finally {
+          jest.useRealTimers();
+        }
+      } else if (failure === 'database') {
+        h.listPublications.mockRejectedValueOnce(new Error('/private/db'));
+      }
+      const lookup = tool(async () => 'ok', {
+        name: 'lookup',
+        description: 'Look up',
+        schema: z.object({}),
+      });
+      const handler = createToolExecuteHandler({
+        runFiles: h.host.session,
+        checkSkillUse: allowSkillUse,
+        getSkillByName: async (name, [id]) => ({
+          _id: id,
+          name,
+          body: 'Stored instructions',
+          version: 1,
+          fileCount: 0,
+        }),
+        provisionFiles: async () => {
+          if (failure === 'provisioning') throw new Error('/private/storage');
+        },
+        loadTools: async () => {
+          if (!h.host.getContext('worker', identity())) throw new Error('Missing execution');
+          return {
+            loadedTools: [lookup],
+            configurable: { codeEnvAvailable: false, accessibleSkillIds: ['skill-id'] },
+          };
+        },
+      });
+      const results = await new Promise<ToolExecuteResult[]>((resolve, reject) => {
+        void handler.handle('on_tool_execute', {
+          agentId: 'worker',
+          executionContext:
+            failure === 'unregistered child'
+              ? { ...identity(), rootRunId: 'other-run' }
+              : identity(),
+          signal: h.signal,
+          toolCalls: [
+            { id: 'code', name: Constants.EXECUTE_CODE, args: {} },
+            { id: 'search', name: EToolResources.file_search, args: {} },
+            { id: 'lookup', name: 'lookup', args: {} },
+            { id: 'skill', name: 'read_file', args: { path: 'my-skill/SKILL.md' } },
+          ],
+          resolve,
+          reject,
+        } as ToolExecuteBatchRequest & { executionContext: SubagentExecutionContext });
+      });
+      if (failure === 'unregistered child') {
+        expect(results.map((result) => result.status)).toEqual([
+          'error',
+          'error',
+          'error',
+          'error',
+        ]);
+        expect(results[2].errorMessage).toMatch(/agent could not be verified/);
+        return;
+      }
+      expect(results.map((result) => result.status)).toEqual([
+        'error',
+        'error',
+        'success',
+        'success',
+      ]);
+      expect(results[3].content).toContain('Stored instructions');
+      if (failure === 'expired' || failure === 'timer') {
+        const { session } = h.host;
+        expect(session.recordFiles?.('worker', identity(), [file('mcp-output')])).toEqual([]);
+        const child = {
+          executionContext: identity(),
+          memberAgentIds: ['worker'],
+          signal: h.signal,
+          resumed: false,
+        };
+        const answer = { content: 'Done' };
+        await expect(session.complete(child, answer)).resolves.toEqual(answer);
+        await expect(session.list('parent')).rejects.toThrow('expired');
+      }
+      expect(results[0].errorMessage).toMatch(/files/i);
+      expect(JSON.stringify(results)).not.toContain('/private');
+    },
+  );
 
   it.each([true, false])(
     'gives a subagent a file uploaded to the code environment, parent code execution=%s',
@@ -841,6 +946,27 @@ describe('run file execution host', () => {
     expect(h.contexts.get('worker')?.codeExecutionContext?.codeSessionKey).toBe(
       'base-agent-session',
     );
+  });
+
+  it('keeps a refused setup file out of a subagent search after publication', async () => {
+    const h = harness();
+    await h.prepare();
+    const embed = h.provisionToVectorDB.getMockImplementation()!;
+    h.provisionToVectorDB.mockImplementation(async (params) => {
+      if (params.file.file_id === 'worker-setup') {
+        throw new RagEmbeddingError('RAG_EMBEDDING_REFUSED', { fileRefused: true });
+      }
+      return embed(params);
+    });
+    await h.host.provision(['file_search'], 'worker', h.signal, identity());
+    await h.publishOutput();
+    h.provisionToVectorDB.mockImplementation(embed);
+
+    const files = await h.host.provision(['file_search'], 'worker', h.signal, identity());
+    expect(getProvisionedFileNotice(files, 'file_search')).toContain('"worker-setup.csv"');
+    expect(
+      h.host.getContext('worker', identity())?.tool_resources?.file_search?.file_ids,
+    ).not.toContain('worker-setup');
   });
 
   it('refreshes after publication while retaining successful resources, context and setup hydration', async () => {

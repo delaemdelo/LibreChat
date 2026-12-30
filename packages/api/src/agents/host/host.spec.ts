@@ -1,9 +1,12 @@
 import express from 'express';
+import { Socket } from 'node:net';
 import { createServer } from 'node:http';
+import { logger } from '@librechat/data-schemas';
 import type { ErrorRequestHandler, Request, RequestHandler, Response } from 'express';
 import type { IUser } from '@librechat/data-schemas';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
+import type { MessageReaders } from '../hooks/source';
 import type { RunHandoverRequest } from './handover';
 import type { ChatTurnOrigin } from '../chat/origin';
 import type { RunSignIn, RunTicket } from './ticket';
@@ -24,15 +27,17 @@ import { DISCORD_EVENT_SOURCE, readChatTurnOrigin, restoreChatTurnOrigin } from 
 import { putResponseToolParameters, takeResponseToolParameters } from '~/middleware/sanitize';
 import { createTextKey, createUserTextCipher } from '~/protection/private/crypto';
 import { readFixedDispatch, restoreFixedDispatch } from '~/schedules/dispatch';
+import { getMessageReaders, getRunGrant, getRunTicket } from './context';
 import { digestToken, mintRunTicket, readRunTicket } from './ticket';
 import { createRunIntake, requireServiceToken } from './intake';
 import { readUpstreamTokens } from '~/auth/openid/upstream';
 import { FIXED_STOP_HEADER } from '~/schedules/private';
-import { getRunGrant, getRunTicket } from './context';
+import { setPluginHookSource } from '../hooks/source';
 import { createTurnSignInReader } from './person';
 import { createRunIngress } from './ingress';
 import { announceTurn } from './generation';
 import { deriveRunKeys } from './keys';
+import { wasNotTaken } from './taken';
 
 const token = 'service-token-'.repeat(4);
 const secret = 'web-only-secret';
@@ -82,19 +87,21 @@ const readGrant = jest.fn(async () => ({ ...grant, balance }));
 interface Caller {
   identity?: Partial<RunHandoverRequest>;
   end?: (ticketId: string) => Promise<void>;
+  listReaders?: () => MessageReaders | undefined;
 }
 
 /** A web process whose own route must stay unused while a host is set. */
 async function web(
   target?: RunHostTarget,
   local: RequestHandler = (_req, res) => void res.send('here'),
-  { identity, end = async () => {} }: Caller = {},
+  { identity, end = async () => {}, listReaders }: Caller = {},
 ) {
   const tickets = { end, follow: async () => {} };
   const ingress = createRunIngress({
     signingSecret: () => secret,
     readTurnSignIn,
     readGrant,
+    listReaders,
     tickets,
   });
   ingress.configure(target);
@@ -127,6 +134,24 @@ async function host(
   app.post('/api/agents/v1/responses', intake('responses'), run);
   app.post('/api/agents/chat', intake('chat'), run);
   return listen(app);
+}
+
+/** An address where `connect` decides what happens, so that no other program can answer there. */
+function intercept(connect: (socket: Socket) => void) {
+  const port = 9;
+  const attempt = jest.fn(connect);
+  const real = Socket.prototype.connect;
+  const spy = jest.spyOn(Socket.prototype, 'connect').mockImplementation(function (
+    this: Socket,
+    ...args: unknown[]
+  ) {
+    if (!JSON.stringify(args).includes(`"port":${port},`)) return Reflect.apply(real, this, args);
+    /** As the real one does; otherwise the first write already fails. */
+    Object.assign(this, { connecting: true });
+    attempt(this);
+    return this;
+  });
+  return { url: `http://127.0.0.1:${port}`, attempt, restore: () => spy.mockRestore() };
 }
 
 const post = (origin: string, body: unknown, init: RequestInit = {}, path = chatPath) =>
@@ -604,6 +629,36 @@ describe('a chat turn on a host', () => {
       expect(await response.text()).toBe(typeof body === 'string' ? body : JSON.stringify(body));
     });
 
+    it.each([
+      ['a chat turn', turnPath],
+      ['an API run', chatPath],
+    ])('tells the queue that %s was not taken', async (_name, path) => {
+      const other: RequestHandler = (_req, res) =>
+        void res.status(503).json({ error: { code: 'unsupported_run_handover' } });
+      const url = await listen(express().use(other));
+      const target = { url, token };
+      const origin = await (path === chatPath ? web(target) : chatWeb(target, typed));
+      const response = await post(origin, { text: 'Hi', clientRequestId: 'request-1' }, {}, path);
+      expect(response.status).toBe(503);
+      expect(response.headers.get('x-lc-run-not-taken')).toBe('1');
+    });
+
+    it('passes on that a run process was not ready, and does not believe it of another answer', async () => {
+      for (const [status, told] of [
+        [503, '1'],
+        [500, null],
+      ] as const) {
+        const url = await host(
+          (_req, res) =>
+            void res.status(status).set('x-lc-run-not-taken', '1').json({ code: 'any' }),
+        );
+        const origin = await chatWeb({ url, token }, typed);
+        const response = await post(origin, { text: 'Hi', clientRequestId: 'r-1' }, {}, turnPath);
+        expect(response.status).toBe(status);
+        expect(response.headers.get('x-lc-run-not-taken')).toBe(told);
+      }
+    });
+
     it('cuts off a refusal whose connection breaks', async () => {
       const url = await host((_req, res) => {
         res.writeHead(503, { 'content-length': '200' }).write('{"error":');
@@ -625,6 +680,8 @@ describe('a chat turn on a host', () => {
     });
     const response = await post(origin, body, {}, '/api/agents/chat/resume');
     expect(response.status).toBe(status);
+    /** It may have started, so queued work does not wait for another process with it. */
+    expect(response.headers.get('x-lc-run-not-taken')).toBeNull();
     expect(await response.json()).toMatchObject({ code });
   });
 });
@@ -676,6 +733,38 @@ describe('a run on a host', () => {
         issuedAt: expect.any(Number),
       },
     });
+  });
+
+  it('says which plugins read messages, in a record that an older host refuses', async () => {
+    const readers: MessageReaders = {
+      hooks: [{ plugin: 'Guard', demand: 'deny' }, { plugin: 'Audit' }],
+      onGuardFailure: 'allow',
+    };
+    const seen: Array<MessageReaders | undefined> = [];
+    const url = await host((_req, res) => {
+      seen.push(getMessageReaders());
+      res.json({});
+    });
+    const target = { url, token };
+    await post(await web(target, undefined, { listReaders: () => readers }), { model: 'agent-1' });
+    await post(await web(target, undefined, { listReaders: () => undefined }), {});
+    expect(seen).toEqual([readers, undefined]);
+
+    const input = {
+      protocol: 'chat.completions' as const,
+      requestId: 'request-1',
+      ticket: 'ticket',
+      grant: packRunGrant(grant),
+    };
+    const req = { headers: {}, body: {}, user: person() } as unknown as RunHandoverRequest;
+    const plain = createRunHandover(req, input);
+    const read = createRunHandover(req, { ...input, readers });
+    expect([plain.version, read.version]).toEqual([RUN_HANDOVER_VERSION, 3]);
+    expect(parseRunHandover(read).ok).toBe(true);
+    const invalid = { ok: false, error: { code: 'invalid_run_handover' } };
+    expect(parseRunHandover({ ...read, version: 1 })).toEqual(invalid);
+    expect(parseRunHandover({ ...plain, version: 3 })).toEqual(invalid);
+    expect(parseRunHandover({ ...read, readers: { hooks: [] } })).toEqual(invalid);
   });
 
   it.each<[string, Partial<RunHandoverRequest>, RunSignIn]>([
@@ -871,16 +960,37 @@ describe('a run on a host', () => {
   });
 
   it('says that nothing started when no host answers', async () => {
-    const gone = await listen(express());
-    await new Promise((resolve) => servers.pop()!.close(resolve));
-    const local = jest.fn();
-    const response = await post(await web({ url: gone, token }, local), {});
-    expect(response.status).toBe(503);
-    expect(response.headers.get('retry-after')).toBe('1');
-    expect(response.headers.get('x-should-retry')).toBeNull();
-    expect(await response.json()).toMatchObject({ error: { code: 'agent_host_unavailable' } });
-    expect(local).not.toHaveBeenCalled();
+    const gone = intercept((socket) => {
+      const error = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+      process.nextTick(() => socket.destroy(error));
+    });
+    try {
+      const local = jest.fn();
+      const response = await post(await web({ url: gone.url, token }, local), {});
+      expect(response.status).toBe(503);
+      expect(response.headers.get('retry-after')).toBe('1');
+      expect(response.headers.get('x-should-retry')).toBeNull();
+      expect(response.headers.get('x-lc-run-not-taken')).toBe('1');
+      expect(await response.json()).toMatchObject({ error: { code: 'agent_host_unavailable' } });
+      expect(local).not.toHaveBeenCalled();
+      expect(gone.attempt).toHaveBeenCalled();
+    } finally {
+      gone.restore();
+    }
   });
+
+  it('says the same of a machine that is gone, whose connection never opens', async () => {
+    const gone = intercept(() => {});
+    try {
+      const origin = await web({ url: gone.url, token });
+      const response = await post(origin, {});
+      expect(response.status).toBe(503);
+      expect(response.headers.get('x-lc-run-not-taken')).toBe('1');
+      expect(gone.attempt).toHaveBeenCalled();
+    } finally {
+      gone.restore();
+    }
+  }, 15_000);
 
   it('sends a run once and says that its outcome is unknown when the connection breaks', async () => {
     const run = jest.fn<void, Parameters<RequestHandler>>((req) => {
@@ -889,6 +999,7 @@ describe('a run on a host', () => {
     const response = await post(await web({ url: await host(run), token }), {});
     expect(response.status).toBe(502);
     expect(response.headers.get('x-should-retry')).toBe('false');
+    expect(response.headers.get('x-lc-run-not-taken')).toBeNull();
     expect(await response.json()).toMatchObject({ error: { code: 'agent_run_outcome_unknown' } });
     expect(run).toHaveBeenCalledTimes(1);
   });
@@ -935,6 +1046,86 @@ describe('a run on a host', () => {
     const response = await post(origin, { background: true }, {}, '/api/agents/v1/responses');
     expect(await response.text()).toBe('here');
     expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe('the plugins of the two processes', () => {
+  let report: jest.SpyInstance;
+  beforeEach(() => {
+    report = jest.spyOn(logger, 'error').mockImplementation(() => logger);
+  });
+  afterEach(() => {
+    setPluginHookSource(undefined);
+    report.mockRestore();
+  });
+
+  /** Sends runs from a web process with `theirs` to a host with `ours`, and tells how many ran. */
+  async function sendRuns(
+    theirs: string | undefined,
+    ours: string,
+    /** Whether the web process and the host require every guard. */
+    [webRequires, hostRequires]: [boolean, boolean],
+    path = chatPath,
+  ) {
+    const fingerprint = jest.fn(() => ours);
+    const requiresGuards = jest.fn(() => hostRequires);
+    const run = jest.fn((_req: Request, res: Response) => void res.json({ ran: true }));
+    const url = await host(run);
+    const origin = await web({ url, token });
+    const responses: globalThis.Response[] = [];
+    for (let i = 0; i < 2; i++) {
+      setPluginHookSource({
+        hasHooks: () => true,
+        register: () => 0,
+        ...(theirs !== undefined && {
+          fingerprint: fingerprint.mockReturnValueOnce(theirs),
+          requiresGuards: requiresGuards.mockReturnValueOnce(webRequires),
+        }),
+      });
+      responses.push(await post(origin, { model: 'agent-1' }, {}, path));
+    }
+    return { ran: run.mock.calls.length, responses };
+  }
+
+  it.each<[string, string | undefined, string, [boolean, boolean]]>([
+    ['are the same', 'same', 'same', [true, true]],
+    ['are the same, not required', 'same', 'same', [false, false]],
+    ['are unknown to an older release', undefined, 'ours', [true, true]],
+  ])('%s: the run starts, and nothing is reported', async (_case, theirs, ours, required) => {
+    expect((await sendRuns(theirs, ours, required)).ran).toBe(2);
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('differ: the run starts, and that is reported once', async () => {
+    expect((await sendRuns('other-1', 'ours', [false, false])).ran).toBe(2);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith(expect.stringContaining('DEPLOYMENT_PLUGIN_HOOKS'));
+  });
+
+  it('differ for long: that is reported again', async () => {
+    const now = jest.spyOn(Date, 'now');
+    try {
+      await sendRuns('other-6', 'ours', [false, false]);
+      now.mockReturnValue(Date.now() + 11 * 60_000);
+      await sendRuns('other-6', 'ours', [false, false]);
+      expect(report).toHaveBeenCalledTimes(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each<[string, string, [boolean, boolean], string]>([
+    ['both processes', 'other-2', [true, true], chatPath],
+    ['both processes, for a response', 'other-3', [true, true], '/api/agents/v1/responses'],
+    ['only the web process', 'other-4', [true, false], chatPath],
+    ['only the host', 'other-5', [false, true], chatPath],
+  ])('differ and are required by %s: no run starts', async (_case, theirs, required, path) => {
+    const { ran, responses } = await sendRuns(theirs, 'ours', required, path);
+    expect(ran).toBe(0);
+    expect(responses.map(({ status }) => status)).toEqual([503, 503]);
+    expect(responses[0].headers.get('retry-after')).toBe('1');
+    expect(wasNotTaken(responses[0])).toBe(true);
+    expect(report).toHaveBeenCalledTimes(1);
   });
 });
 

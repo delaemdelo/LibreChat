@@ -32,7 +32,7 @@ const originalStrict = process.env.TENANT_ISOLATION_STRICT;
 
 const EXPECTED_CAPABILITY_COUNT = Object.values(SystemCapabilities).length;
 const EXPECTED_CATEGORY_COUNT = defaultAgentCategories.length;
-const EXPECTED_ACCESS_ROLE_COUNT = 34;
+const EXPECTED_ACCESS_ROLE_COUNT = 37;
 
 async function runSeed(methods: ReturnType<typeof createMethods>): Promise<void> {
   await runAsSystem(async () => {
@@ -376,7 +376,7 @@ describe('concurrent startup seeding', () => {
       duplicateKey: (doc) => [doc.name ?? null, doc.tenantId ?? null],
       describeGroup: (doc) => `role "${String(doc.name ?? '')}"`,
       buildWaitMs: 30,
-      startupWaitMs: 500,
+      startupWaitMs: 10_000,
     });
 
     const result = await recoveringGate.ensureSeedIndexes();

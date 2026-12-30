@@ -4,7 +4,11 @@ import type { AgentTriggerDeliveryFailure } from '../triggers/engine';
 import type { createResponseRetirement } from './retirement';
 import type { ResponseError } from './types';
 import { RESPONSE_WORKER_TOKEN_EXPIRED } from './worker';
+import { START_EXPIRED } from '../triggers/wait';
 import { responseTenantId } from './scope';
+
+/** The error code of a response whose run nobody started before its time was over. */
+export const NOT_STARTED_IN_TIME = 'not_started_in_time';
 
 export interface ResponseRefusalDependencies {
   retire: ReturnType<typeof createResponseRetirement>;
@@ -15,6 +19,12 @@ export interface ResponseRefusalDependencies {
 
 /** Why the response ended, in the owner's terms. Only a refusal's own code leaves the queue. */
 export function refusalError({ status, code }: AgentTriggerDeliveryFailure): ResponseError {
+  if (code === START_EXPIRED)
+    return {
+      type: 'server_error',
+      code: NOT_STARTED_IN_TIME,
+      message: 'The Agent did not start this request in time.',
+    };
   // An expired worker token is the queue's own trouble, not a refusal.
   if (status == null || status < 400 || status >= 500 || code === RESPONSE_WORKER_TOKEN_EXPIRED)
     return {

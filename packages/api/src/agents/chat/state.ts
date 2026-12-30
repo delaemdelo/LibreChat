@@ -1,6 +1,7 @@
 import type { SubagentTriggerProjection, ConversationMethods } from '@librechat/data-schemas';
-import type { TMessageTrigger } from 'librechat-data-provider';
+import type { PluginNote, TMessageTrigger } from 'librechat-data-provider';
 import type { ConversationCodeEnvironmentDecision } from '~/code/decision';
+import type { BalanceHold } from '~/middleware/checkBalance';
 
 type WriteContext = NonNullable<Parameters<ConversationMethods['saveConvo']>[0]>;
 
@@ -32,11 +33,15 @@ export interface ChatTurnState {
   readonly shared?: boolean;
   /** The generation stream the run publishes to. */
   readonly streamId?: string;
+  /** What plugins tell the model along with the turn's message. */
+  readonly pluginContext?: PluginNote[];
   readonly project?: EventProjectFence;
   /** Where the run's code executes, as agent setup decided it. */
   readonly codeEnvironment?: ConversationCodeEnvironmentDecision;
   /** Credits the turn holds against its owner's balance, which a pause records. */
   readonly heldCredits?: number;
+  /** The reservation that holds them, which the turn's charges lower. */
+  readonly hold?: BalanceHold;
 }
 
 /** See `ORIGIN` in `agents/chat/origin.ts` for why this is a registered symbol. */

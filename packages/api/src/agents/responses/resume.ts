@@ -18,8 +18,9 @@ import type { ResumeContentProtectionDependencies } from '../hitl/protection';
 import type { ResolveChatProjectContextDeps } from '~/projects/context';
 import type { Response, ResponseResumeAdmissionResult } from './types';
 import type { JobMetadataPatch } from '~/stream/interfaces/IJobStore';
-import type { ResponseFileCipherFactory } from '../remote/fileCipher';
+import type { OwnerTextFactory } from '~/protection/private/owner';
 import type { ResponseDecisionDependencies } from './decision';
+import type { ToolInputResumeValue } from '../hitl/input';
 import type { ProjectGrantDeps } from '~/projects/access';
 import type { GenerationJob } from '~/types/stream';
 import {
@@ -33,6 +34,7 @@ import {
 } from '../hitl/policy';
 import { hasDurableAgentInterruptCheckpoint, resolveCheckpointerConfig } from '../checkpointer';
 import { getChatProjectContextKey, resolveChatProjectContext } from '~/projects/context';
+import { responseTenantId, responseProcessId, isResponseTenantId } from './scope';
 import { isContentTraversalLimitError } from '~/protection/adapters/nested';
 import { projectReaderFor, projectsAccessFor } from '~/projects/access';
 import { checkpointOwnerNamespacePrefix } from '~/stream/checkpoints';
@@ -42,11 +44,9 @@ import { getLookupConcurrency } from '~/utils/concurrency';
 import { resolveResponseReviewDecision } from './decision';
 import { readBackgroundFileRequest } from './fileRequest';
 import { canonicalResponseJSON } from './background';
-import { isResponseTenantId } from './scope';
-import { responseTenantId } from './scope';
 
 export interface ResponseResumeValidationDependencies {
-  getFileCipher?: ResponseFileCipherFactory;
+  getOwnerText?: OwnerTextFactory;
   findUser: (userId: string) => Promise<IUser | null>;
   getConfig: (user: IUser) => Promise<AppConfig>;
   content: ResumeContentProtectionDependencies;
@@ -82,7 +82,7 @@ export function createResponseResumeValidation(deps: ResponseResumeValidationDep
       return;
     }
     if (!retained.success) return;
-    const originalRequest = readBackgroundFileRequest(record, deps.getFileCipher);
+    const originalRequest = await readBackgroundFileRequest(record, deps.getOwnerText);
     if (
       !action.requestFingerprint ||
       !action.requestFingerprintV2 ||
@@ -192,7 +192,7 @@ export function createResponseResumeValidation(deps: ResponseResumeValidationDep
         : undefined;
     const answer = batch == null ? decision.answer : JSON.stringify({ answers: batch });
     let inspectionResolution: Parameters<typeof preflightResumeContent>[0]['resumeValue'];
-    if (resolution.type === 'tool_approval') inspectionResolution = resolution.value;
+    if (resolution.type !== 'ask_user_question') inspectionResolution = resolution.value;
     else if ('answers' in resolution.value)
       inspectionResolution = { answer: JSON.stringify({ answers: resolution.value.answers }) };
     else inspectionResolution = resolution.value;
@@ -204,9 +204,14 @@ export function createResponseResumeValidation(deps: ResponseResumeValidationDep
       conversationId: record.conversationId,
       user: record.userId,
     });
-    const originalMessage = messages?.find(
-      (message) => message.messageId === job.metadata.userMessage?.messageId,
-    );
+    /** The job of a run over the API names no user message. The pause does, and the stored one is
+     * what the content rules read. */
+    const originalId =
+      job.metadata.userMessage?.messageId ?? action.resumeContext?.responseParentMessageId;
+    const originalMessage = messages?.find((message) => message.messageId === originalId);
+    const userMessage =
+      job.metadata.userMessage ??
+      (originalMessage?.messageId ? { messageId: originalMessage.messageId } : undefined);
     const prepared = await preflightResumeContent(
       {
         appConfig: {
@@ -216,7 +221,7 @@ export function createResponseResumeValidation(deps: ResponseResumeValidationDep
         endpointOption: { agent: Promise.resolve(agent) },
         conversationId: record.conversationId,
         user,
-        jobMetadata: job.metadata,
+        jobMetadata: { ...job.metadata, userMessage },
         pendingAction: action,
         body: { ...(answer == null ? {} : { answer }), decisions: decision.decisions },
         resumeValue: inspectionResolution,
@@ -274,7 +279,14 @@ export function createResponseResumeValidation(deps: ResponseResumeValidationDep
       decision,
       resolution: mapped.resolution,
     });
-    return provenance ? { ok: true, provenance, toolDecisions: decision.decisions } : { ok: false };
+    if (!provenance) return { ok: false };
+    const { resolution } = mapped;
+    return {
+      ok: true,
+      provenance,
+      toolDecisions: decision.decisions,
+      ...(resolution.type === 'tool_input' && { toolInputs: resolution.value.answers }),
+    };
   };
   return { validateDecision, validateResume };
 }
@@ -299,10 +311,14 @@ export interface ResponseResumeAdmissionDependencies {
         provenance: ResumeProvenance;
         /** The decisions this resume runs, for the job's approval records and the audit log. */
         toolDecisions?: readonly Agents.ToolApprovalResolution[];
+        /** The answers this resume gives to its tools, for the job's records. */
+        toolInputs?: ToolInputResumeValue['answers'];
       }
     | { ok: false }
   >;
   now?: () => number;
+  /** This process's presence id. */
+  processId?: () => Promise<string | undefined>;
 }
 
 export type { ResponseResumeAdmissionResult } from './types';
@@ -377,6 +393,7 @@ export function createResponseResumeAdmission(deps: ResponseResumeAdmissionDepen
           {
             ...validation.provenance,
             toolDecisions: validation.toolDecisions,
+            toolInputs: validation.toolInputs,
             providerExecutionId: intent.providerExecutionId,
             providerDrained: true,
           },
@@ -413,6 +430,7 @@ export function createResponseResumeAdmission(deps: ResponseResumeAdmissionDepen
       intent.providerExecutionId,
       JSON.stringify({ ...resuming, status: 'in_progress' }),
       (deps.now ?? Date.now)(),
+      await responseProcessId(current, deps.processId),
     );
     if (!admitted.ok) return unavailable;
     return {

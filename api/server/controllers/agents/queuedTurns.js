@@ -16,12 +16,14 @@ const dependencies = (req) => {
   } = require('~/server/services/Agents/triggers');
   return {
     methods: db,
+    config: req.config,
     getKey: () => process.env.CREDS_KEY,
     lifecycle: {
       schedule: scheduleAgentQueuedTurn,
       cancel: cancelAgentQueuedTurn,
     },
     getFiles: db.getFiles,
+    holdFiles: db.holdFiles,
     updateFilesUsage: db.updateFilesUsage,
     checkAgentAccess: createAgentAccessCheck(req),
     isPrincipalActive: db.isAgentTriggerPrincipalActive,
@@ -59,6 +61,7 @@ const AgentQueuedTurnCancelController = async (req, res) => {
         req.user ?? {},
         req.params?.queuedTurnId,
         dependencies(req),
+        req.query?.resend,
       ),
     );
   } catch (error) {

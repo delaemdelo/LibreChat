@@ -55,6 +55,9 @@ export const readSignInNames = (settings: ProgramSettings): string[] =>
 export const namesAccount = (settings: ProgramSettings): boolean =>
   [...readNames(settings)].some((name) => name.startsWith(USER_PREFIX));
 
+/** Whether one person's program differs from that of the next. */
+export const isPersonal = (settings: ProgramSettings): boolean => readNames(settings).size > 0;
+
 /** The token for Microsoft Graph, which was put into a copy of the settings before the rest. */
 function readGraphToken(declared: ProgramSettings, prepared: ProgramSettings): string | null {
   const filled = textsOf(prepared);
@@ -122,18 +125,13 @@ export function fillProgram(
   { saved, body, signIn }: ProgramValues,
   user?: SignInUser,
 ): StdioOptions {
-  const given = Object.entries(signIn);
+  const given = new Map(Object.entries(signIn).map(([name, value]) => [`{{${name}}}`, value]));
   const filled = processMCPEnv({
     user,
     body,
     options: declared,
     customUserVars: saved,
-    beforeCredentialResolution: (text) =>
-      given.reduce(
-        (result, [name, value]) =>
-          value == null ? result : result.replaceAll(`{{${name}}}`, () => value),
-        text,
-      ),
+    beforeCredentialResolution: (placeholder) => given.get(placeholder) ?? undefined,
   });
   if (!('command' in filled)) throw new Error('These settings are not those of a program');
   return filled;

@@ -14,8 +14,8 @@ import type {
 } from './contracts';
 import type { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
 import type { FixedResumeOutcome } from '~/stream/interfaces/IJobStore';
+import type { OwnerTextFactory } from '~/protection/private/owner';
 import type { TurnFailure } from '~/agents/authority/settle';
-import type { TextKey } from '~/protection/private/crypto';
 import type { GenerationJob } from '~/types/stream';
 import type { ServerRequest } from '~/types/http';
 import type { ConversationClaim } from './claim';
@@ -26,6 +26,7 @@ import {
   retryRedisFinalization,
 } from '~/stream/redisOutage';
 import { GENERATION_RECOVERY_FAILED_ERROR } from '~/stream/GenerationJobManager';
+import { getChatFallbackText, getPlainErrorText } from '~/agents/failures/host';
 import { readEventBinding, extendChatTurnOrigin } from '~/agents/chat/origin';
 import { PROJECT_CONTEXT_CHANGED_REASON } from '~/projects/resume';
 import { classifyTurnFailure } from '~/agents/authority/settle';
@@ -52,7 +53,7 @@ export function readFixedApproval(req: object): Target | undefined {
 }
 
 export function createFixedApprovalResolver(deps: {
-  getKey: () => TextKey | undefined;
+  getOwnerText: OwnerTextFactory;
   canAccess: (target: Target) => Promise<boolean>;
   registry: Pick<ScheduleMethods, 'getFixedScheduleJob'>;
   jobs: Pick<GenerationJobManagerClass, 'getJobStore' | 'getJob'>;
@@ -61,17 +62,17 @@ export function createFixedApprovalResolver(deps: {
     const { conversationId, actionId, generationCreatedAt } = req.body ?? {};
     const user = (req as ServerRequest).user;
     const reference = req.headers[FIXED_APPROVAL_HEADER];
-    const key = deps.getKey();
+    const text = user?.id ? deps.getOwnerText(user.id) : undefined;
     if (
       typeof reference === 'string' &&
-      key &&
+      text &&
       user?.id &&
       typeof conversationId === 'string' &&
       typeof actionId === 'string' &&
       Number.isSafeInteger(generationCreatedAt)
     ) {
       const references = createFixedPauseReferences({
-        key,
+        text,
         registry: deps.registry,
         store: deps.jobs.getJobStore(),
       });
@@ -527,10 +528,11 @@ function createResumeExecution(
       return false;
     }
     try {
-      if (!fixed || started) return await complete(fixed ? GENERIC_RESUME_ERROR : message);
+      const generic = getChatFallbackText(undefined, GENERIC_RESUME_ERROR);
+      if (!fixed || started) return await complete(fixed ? generic : message);
       // The approval was consumed, but startup may have been refused or lost its reply.
       // Only the exact running reservation can be retired, never a started provider.
-      retired = await jobs.completeJob(streamId, GENERIC_RESUME_ERROR, job.createdAt, {
+      retired = await jobs.completeJob(streamId, generic, job.createdAt, {
         expectedProviderExecutionId: provider,
         requireUnstartedProvider: true,
       });
@@ -686,7 +688,10 @@ function createResumeExecution(
       const redisInterrupted =
         isRedisOutage(lastFinalizeError) || isRedisStreamInterrupted(job.abortController.signal);
       const classified = classifyTurnFailure(error, false);
-      let outcome: TurnFailure = { status: 'error', error: message || GENERIC_RESUME_ERROR };
+      let outcome: TurnFailure = {
+        status: 'error',
+        error: getPlainErrorText(message) || GENERIC_RESUME_ERROR,
+      };
       if (redisInterrupted) {
         outcome = { status: 'interrupted', error: 'Generation interrupted' };
       } else if (classified.status === 'skipped_balance') {

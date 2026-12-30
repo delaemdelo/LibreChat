@@ -5,6 +5,7 @@ const {
   generateCheckAccess,
   createSchedulesHandlers,
   createFixedPauseHandler,
+  createOwnerTextFactory,
   createFixedStopHandlers,
   createFixedStreamHandler,
   GenerationJobManager,
@@ -22,6 +23,7 @@ const canAccessFixedPause = require('~/server/services/Schedules/pause');
 const methods = require('~/models');
 
 const { getRoleByName } = methods;
+const getOwnerText = createOwnerTextFactory('schedules', methods);
 
 const router = express.Router();
 router.use(requireJwtAuth, rejectClusteredScheduleWrites);
@@ -42,6 +44,7 @@ const handlers = createSchedulesHandlers({
   ...scheduleWrites,
   fireNow: fireScheduleNow,
   wake: wakeSchedules,
+  listAwayDeliveries: methods.listAwayAgentTriggerDeliveries,
   // Quiesce-then-erase delete: stops new claims, settles provably job-less runs
   // synchronously, aborts live ones, and reports honestly (see ScheduleDeleteResult);
   // a delivered abort erases on the generation's own outcome write, in any topology.
@@ -69,7 +72,7 @@ router.get(
   '/runs/:runId/pause',
   checkSchedulesAccess,
   createFixedPauseHandler({
-    getKey: () => process.env.CREDS_KEY,
+    getOwnerText,
     canAccess: canAccessFixedPause,
     registry: methods,
     jobs: GenerationJobManager,
@@ -80,7 +83,7 @@ router.get(
   checkSchedulesAccess,
   protectChatReplayTelemetry,
   createFixedStreamHandler({
-    getKey: () => process.env.CREDS_KEY,
+    getOwnerText,
     registry: methods,
     jobs: GenerationJobManager,
     canAccess: canAccessFixedPause,

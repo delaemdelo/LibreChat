@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback, startTransition } from 'react
 import { useAtomValue } from 'jotai';
 import { useRecoilValue } from 'recoil';
 import { useMediaQuery } from '@librechat/client';
+import { ReplyMemoriesProvider } from '@librechat/chat/react';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import {
   useFileMap,
@@ -67,6 +68,7 @@ import { useHealthCheck } from '~/data-provider';
 import SkipLink from '~/components/Nav/SkipLink';
 import Settings from '~/components/Nav/Settings';
 import { Banner } from '~/components/Banners';
+import ArtifactRoom from './ArtifactRoom';
 import ChatRecord from './Record';
 import store from '~/store';
 
@@ -276,7 +278,9 @@ function RootLayout() {
                       /^\/(skills|prompts)\/?$/.test(location.pathname) ? (
                         <Navigate to={`/workspace/${location.pathname.split('/')[1]}`} replace />
                       ) : (
-                        <Outlet />
+                        <ArtifactRoom>
+                          <Outlet />
+                        </ArtifactRoom>
                       )}
                     </MCPAppsPolicyProvider>
                   </div>
@@ -331,19 +335,22 @@ export default function Root() {
   return (
     <>
       <ChatRecord />
-      <ChatSettingsProvider>
-        <SteerHostProvider host={appSteerHost}>
-          <ChatHostProvider host={appChatHost}>
-            <StreamHostProvider host={appStreamHost}>
-              <ComposerHostProvider host={appComposerHost}>
-                <DraftUndoContext.Provider value={capture}>
-                  <RootLayout />
-                </DraftUndoContext.Provider>
-              </ComposerHostProvider>
-            </StreamHostProvider>
-          </ChatHostProvider>
-        </SteerHostProvider>
-      </ChatSettingsProvider>
+      {/** What the person opens in a reply stays open while this signed-in page lives. */}
+      <ReplyMemoriesProvider>
+        <ChatSettingsProvider>
+          <SteerHostProvider host={appSteerHost}>
+            <ChatHostProvider host={appChatHost}>
+              <StreamHostProvider host={appStreamHost}>
+                <ComposerHostProvider host={appComposerHost}>
+                  <DraftUndoContext.Provider value={capture}>
+                    <RootLayout />
+                  </DraftUndoContext.Provider>
+                </ComposerHostProvider>
+              </StreamHostProvider>
+            </ChatHostProvider>
+          </SteerHostProvider>
+        </ChatSettingsProvider>
+      </ReplyMemoriesProvider>
     </>
   );
 }

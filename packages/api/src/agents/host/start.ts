@@ -22,7 +22,7 @@ import { abstainFromLeadership } from '~/cluster';
 import { RUN_HANDOVER_PATHS } from './handover';
 import { requireServiceToken } from './intake';
 import { createMetrics } from '~/app/metrics';
-import { refuseUnavailable } from './client';
+import { refuseNotTaken } from './client';
 
 const DEFAULT_PORT = 3081;
 const DEFAULT_ADDRESS = 'localhost';
@@ -49,6 +49,8 @@ export interface RunHostDependencies {
   /** Stops what the app opened as it loaded, at shutdown and when the start fails. */
   close: () => Promise<void>;
   redis: RedisReadinessClients;
+  /** Resolves when the database answers in time. */
+  pingDatabase: (limitMs: number) => Promise<unknown>;
   env: NodeJS.ProcessEnv;
 }
 
@@ -76,7 +78,12 @@ async function serve(deps: RunHostDependencies): Promise<Server> {
   app.get('/livez', (_req, res) => void res.status(200).send('OK'));
   app.get(
     '/readyz',
-    createReadinessHandler(() => ready, deps.redis, { isDraining: isShutdownInProgress }),
+    createReadinessHandler(() => ready, deps.redis, {
+      checks: { database: config.config?.server?.readiness?.checks?.database },
+      silentMs: config.config?.server?.readiness?.silentMs,
+      isDraining: isShutdownInProgress,
+      pingDatabase: deps.pingDatabase,
+    }),
   );
   app.use('/metrics', metricsRouter);
   app.use(requireServiceToken(settings.tokens));
@@ -89,7 +96,7 @@ async function serve(deps: RunHostDependencies): Promise<Server> {
   /* The web process does not ask `/readyz` before it sends a run. */
   app.use((req, res, next) => {
     if (ready) return next();
-    refuseUnavailable(res, protocolOf(req.path));
+    refuseNotTaken(res, protocolOf(req.path));
   });
   deps.mount(app, config);
 

@@ -141,7 +141,7 @@ import { filterPersistableAbortContent } from './abortContent';
 import { toClientPendingAction } from '~/agents/hitl/policy';
 import { markAbortedCompactionContent } from '~/agents/compaction';
 import { ApprovalLifecycle, pausePersistenceActionId } from './ApprovalLifecycle';
-import { projectPendingMCPOAuthPrompts } from '~/mcp/oauth/resume';
+import { getActionPromptCallId, projectPendingMCPOAuthPrompts } from '~/mcp/oauth/resume';
 import { isPrivateScheduleStream } from '~/schedules/private';
 import { sanitizeJobMetadata, isListedChatJob, partialAssistantFields } from './metadata';
 
@@ -621,7 +621,9 @@ function getReplayStepId(event: t.ServerSentEvent): unknown {
   }
 
   if (event.event === 'on_run_step' || event.event === 'on_run_step_delta') {
-    return 'id' in event.data ? event.data.id : undefined;
+    const stepId = 'id' in event.data ? event.data.id : undefined;
+    const actionCallId = getActionPromptCallId(event);
+    return actionCallId == null ? stepId : `${stepId}:${actionCallId}`;
   }
 
   if (event.event === 'on_run_step_completed') {
@@ -686,11 +688,10 @@ function isOAuthReplayEvent(event: t.ServerSentEvent): boolean {
     if (delta == null || typeof delta !== 'object') {
       return false;
     }
-    if (!('tool_calls' in delta) || !hasOAuthToolCall(delta.tool_calls)) {
-      return false;
-    }
-
-    return true;
+    return (
+      ('tool_calls' in delta && hasOAuthToolCall(delta.tool_calls)) ||
+      getActionPromptCallId(event) != null
+    );
   }
 
   if (event.event === 'on_run_step_completed') {
@@ -1126,6 +1127,30 @@ class GenerationJobManagerClass {
    * predecessor detaches. The callback may otherwise target a same-stream
    * successor that never owned the departing SSE response. */
   private fencedSubscriberDetachments = new Set<string>();
+
+  private readonly publications = new Map<Promise<void>, { streamId: string; startedAt: Date }>();
+
+  /** External persistence continues after provider drain. Track it under the same shutdown deadline. */
+  beginTerminalPublication(streamId: string): () => void {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.publications.set(promise, { streamId, startedAt: new Date() });
+    return () => {
+      this.publications.delete(promise);
+      resolve();
+    };
+  }
+
+  /** Map iteration follows insertion order. No publication begun before this time is still open. */
+  publicationFloor(): Date {
+    return this.publications.values().next().value?.startedAt ?? new Date();
+  }
+
+  isPublishing(streamId: string): boolean {
+    for (const publication of this.publications.values()) {
+      if (publication.streamId === streamId) return true;
+    }
+    return false;
+  }
 
   /** Rejects new jobs once graceful shutdown has started. */
   private shuttingDown = false;
@@ -3706,6 +3731,7 @@ class GenerationJobManagerClass {
         previewTasks: jobData.previewTasks,
         a2aAnswers: jobData.a2aAnswers,
         runTicketId: jobData.runTicketId,
+        writesChat: jobData.writesChat,
         generationProtocolVersion: jobData.generationProtocolVersion,
         earlyBufferOverflow: jobData.earlyBufferOverflow,
         userMessage: jobData.userMessage,
@@ -3715,6 +3741,7 @@ class GenerationJobManagerClass {
         eventProject: jobData.eventProject,
         ephemeralRun: jobData.ephemeralRun,
         codeApprovalMode: jobData.codeApprovalMode,
+        codeApprovalModeSentAt: jobData.codeApprovalModeSentAt,
         userSubmittedPaths: jobData.userSubmittedPaths,
         userSubmittedMessageFieldPaths: jobData.userSubmittedMessageFieldPaths,
         sender: jobData.sender,
@@ -5384,9 +5411,11 @@ class GenerationJobManagerClass {
 
     if (beforeErrorPublication) {
       const recovery = this.terminalClaimRecoveries.get(claim);
+      let turnStored = false;
       let persistenceFinalized = false;
       try {
         const conversation = await beforeErrorPublication();
+        turnStored = true;
         persistenceFinalized =
           claim.terminalPersistenceOwner === 'external' ||
           (await this.finalizeTerminalPayload(
@@ -5401,8 +5430,17 @@ class GenerationJobManagerClass {
           `[GenerationJobManager] Failed required error persistence for ${streamId}:`,
           persistenceError,
         );
+        const owned = claim.terminalPersistenceOwner !== 'external';
+        /** Without a stored turn an open page has no history to read the reason from. Once the job
+         * is settled it gets the error the job holds, as a page that connects later does. */
+        if (owned && !turnStored) {
+          persistenceFinalized = await this.finalizeTerminalPayload(
+            claim,
+            JSON.stringify(buildTerminalPersistenceReconcile(claim)),
+          ).catch(() => false);
+        }
         try {
-          if (claim.terminalPersistenceOwner !== 'external')
+          if (owned && !persistenceFinalized)
             await this.publishTerminalPayload(claim, null, recovery != null);
         } catch (publishError) {
           logger.error(
@@ -5479,6 +5517,8 @@ class GenerationJobManagerClass {
       retainTerminalPersistence?: true;
       /** Nobody stopped it: the run ends as failed, with the same final event. */
       failed?: boolean;
+      /** A person stopped it: the reply of the final event is marked so. */
+      stopped?: boolean;
       /** Epoch observed by the authenticated route. Without this fence, a
        * same-stream replacement between authorization and the manager read
        * could be stopped by a stale request intended for its predecessor. */
@@ -5904,6 +5944,7 @@ class GenerationJobManagerClass {
               conversationId: jobData.conversationId,
               text: jobData.userMessage.text ?? '',
               quotes: jobData.userMessage.quotes,
+              pluginContext: jobData.userMessage.pluginContext,
               imageEdit: jobData.userMessage.imageEdit,
               privacyRevision: jobData.userMessage.privacyRevision,
               isCreatedByUser: true,
@@ -5917,7 +5958,7 @@ class GenerationJobManagerClass {
               parentMessageId: userMessageId,
               conversationId: jobData.conversationId,
               content: abortContent,
-              ...partialAssistantFields(jobData),
+              ...partialAssistantFields(jobData, options?.stopped),
               sender: jobData.sender ?? 'AI',
               endpoint: jobData.endpoint,
               iconURL: jobData.iconURL,
@@ -9442,6 +9483,7 @@ class GenerationJobManagerClass {
         conversationId: message.conversationId,
         text: message.text,
         quotes: message.quotes,
+        pluginContext: message.pluginContext,
         privacyRevision: message.privacyRevision,
         /** A turn paused for approval applies the same image area when it resumes. */
         ...(message.imageEdit != null && { imageEdit: message.imageEdit }),
@@ -9539,12 +9581,13 @@ class GenerationJobManagerClass {
      *  one is being awaited — the controller registers its detached chain just before its
      *  initialization settlement resolves — and a one-time snapshot would return between
      *  the two, tearing down the store and transport under a still-running provider. */
-    while (this.openProviderExecutions.size > 0) {
+    while (this.openProviderExecutions.size > 0 || this.publications.size > 0) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         break;
       }
       const pending = [...this.openProviderExecutions.values()].map((entry) => entry.promise);
+      pending.push(...this.publications.keys());
       let timer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
@@ -9558,6 +9601,11 @@ class GenerationJobManagerClass {
           clearTimeout(timer);
         }
       }
+    }
+    if (this.publications.size > 0) {
+      logger.warn(
+        `[GenerationJobManager] ${this.publications.size} terminal publication(s) still pending at shutdown`,
+      );
     }
     const unsettled = this.openProviderExecutions.size;
     if (unsettled > 0) {
@@ -10160,6 +10208,7 @@ class GenerationJobManagerClass {
       entry.settle();
     }
     this.openProviderExecutions.clear();
+    this.publications.clear();
   }
 
   /** Positive owner receipt; a job flag alone also covers initialization and owner loss. */
@@ -10892,7 +10941,9 @@ class GenerationJobManagerClass {
       iconURL: jobData.iconURL,
       model: jobData.model,
       titleEvent,
-      replayEvents,
+      /** An action's prompt leaves only as a pending one: replayed onto a finished call, its
+       *  event would drop the output. */
+      replayEvents: replayEvents?.filter((event) => getActionPromptCallId(event) == null),
       pendingOAuthPrompts: projectPendingMCPOAuthPrompts(replayEvents, effectiveRunSteps),
       collectedUsage,
       contextUsage,
@@ -11630,6 +11681,39 @@ class GenerationJobManagerClass {
       tenantId,
       (job) => isListedChatJob(job) && !isPrivateScheduleStream(job.streamId),
     );
+  }
+
+  /**
+   * What a page shows as running: the chats whose own stream it can follow, and in `answering` the
+   * chats that runs with a stream of their own write into (`writesChat`), each with its runs. Such a
+   * run has an id of its own, which names no chat, so it is not among `activeJobIds`, where a page
+   * would ask for a chat of that id. It is named here until its answer is stored, which for a
+   * background response is after its job has ended.
+   */
+  async getActiveChatsForUser(
+    userId: string,
+    tenantId?: string,
+  ): Promise<{ activeJobIds: string[]; answering: Record<string, string[]> }> {
+    const answering = new Map<string, string[]>();
+    const isListed = (job: SerializableJobData) =>
+      isListedChatJob(job) && !isPrivateScheduleStream(job.streamId);
+    const note = (job: SerializableJobData) => {
+      if (!job.writesChat || !job.conversationId || !isListed(job)) return;
+      answering.set(job.conversationId, [
+        ...(answering.get(job.conversationId) ?? []),
+        job.streamId,
+      ]);
+    };
+    const activeJobIds = await this.jobStore.getActiveJobIdsByUser(
+      userId,
+      tenantId,
+      (job) => {
+        note(job);
+        return isListed(job) && (!job.conversationId || job.conversationId === job.streamId);
+      },
+      note,
+    );
+    return { activeJobIds, answering: Object.fromEntries(answering) };
   }
 
   /** Returns every generation whose provider can still mutate user-owned data,

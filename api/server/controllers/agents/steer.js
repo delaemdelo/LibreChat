@@ -4,7 +4,11 @@ const {
   handleSteerCancel,
   handleSteerArm,
 } = require('@librechat/api');
-const { logger, ResourceCapabilityMap } = require('@librechat/data-schemas');
+const {
+  logger,
+  ResourceCapabilityMap,
+  createChatExpirationDate,
+} = require('@librechat/data-schemas');
 const {
   Permissions,
   ResourceType,
@@ -117,9 +121,12 @@ const runSteerController = async (req, res, requireIdempotentDelivery) => {
     const expectedAgentId = requireIdempotentDelivery ? req.body?.agentId : undefined;
     const { status, body } = await handleSteerRequest(req.user ?? {}, req.body ?? {}, {
       generationProtocolVersion,
+      config: req.config,
       signal: abortController.signal,
       ...(requireIdempotentDelivery && { requireIdempotentDelivery: true }),
       getFiles: db.getFiles,
+      holdFiles: db.holdFiles,
+      createChatExpirationDate,
       updateFilesUsage: db.updateFilesUsage,
       checkAgentAccess: requireIdempotentDelivery
         ? async (run) =>

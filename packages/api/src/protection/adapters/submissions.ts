@@ -17,6 +17,7 @@ import {
   visitNestedStrings,
 } from './nested';
 import { getCanonicalFileInspectionCoverage } from '../files';
+import { findToolInputAnswers } from '../provenance';
 
 interface AgentEdgeInput {
   readonly description?: string;
@@ -216,6 +217,10 @@ interface StoredToolCallInput {
   readonly args?: unknown;
   readonly arguments?: unknown;
   readonly output?: unknown;
+  /** The questions of the tool, with the answers it got. */
+  readonly inputs?: readonly ({ readonly answer?: unknown } | null | undefined)[];
+  /** What a subagent did that this call started, with calls of its own. */
+  readonly subagent_content?: unknown;
   readonly function?: {
     readonly name?: unknown;
     readonly arguments?: unknown;
@@ -1193,6 +1198,9 @@ const STORED_MESSAGE_ATTACHMENT_ARRAY_SCOPES: readonly ContentTraversalScope[] =
 const STORED_MESSAGE_TOOL_CALL_ARRAY_SCOPES: readonly ContentTraversalScope[] = [
   { source: 'tool_argument', fields: ['name', 'arguments', 'output'] },
 ];
+const STORED_MESSAGE_TOOL_INPUT_ARRAY_SCOPES: readonly ContentTraversalScope[] = [
+  { source: 'tool_argument', fields: ['arguments'] },
+];
 const STORED_MESSAGE_QUOTE_ARRAY_SCOPES: readonly ContentTraversalScope[] = [
   { source: 'message', fields: ['quote'] },
 ];
@@ -1695,6 +1703,18 @@ function extractStoredMessageContentWithBudget(
             `stored-message.content.${index}.tool-call.arguments`,
             `/content/${index}/tool_call/arguments`,
           );
+          /** What a person answered is an argument of the tool that asked, also in a subagent. */
+          const { answers, overflowed } = findToolInputAnswers(
+            toolCall,
+            `/content/${index}/tool_call`,
+          );
+          if (overflowed) markTraversalIncomplete(STORED_MESSAGE_TOOL_INPUT_ARRAY_SCOPES);
+          withReservedTraversalWork(1, () => {
+            for (const { path, answer } of answers) {
+              if (!consumeTraversalWork(STORED_MESSAGE_TOOL_INPUT_ARRAY_SCOPES)) break;
+              addToolValue(answer, 'arguments', `stored-message${path.replaceAll('/', '.')}`, path);
+            }
+          });
           addToolValue(
             toolCall?.function?.name,
             'name',
@@ -1907,7 +1927,10 @@ function extractStoredMessageContentWithBudget(
       }
     }
   }
-  fragments.push(...extractFeedbackContent(input));
+  // The top-level text belongs to the message. Only the feedback endpoint accepts it as feedback.
+  if (input?.feedback != null) {
+    fragments.push(...extractFeedbackContent({ feedback: input.feedback }));
+  }
   if (!traversalComplete) {
     traversalScopes.push(
       { source: 'message', fields: ['content_part'] },

@@ -576,9 +576,35 @@ describe('the answer so far', () => {
       { failureCode: 'model_busy', retryable: true },
     ],
     [
+      'a run that never started as retryable',
+      {
+        status: 'failed',
+        error: { type: 'server_error', code: 'not_started_in_time', message: 'Not started.' },
+      },
+      { failureCode: 'not_started_in_time', failureReason: undefined, retryable: true },
+    ],
+    [
       'no reason it does not know',
       { status: 'failed', reason: 'of_a_newer_server' as Response['reason'] },
       { failureCode: undefined, retryable: true },
+    ],
+    [
+      'what a plugin said about a message it refused, cut to a length',
+      {
+        status: 'failed',
+        reason: 'plugin_refused',
+        error: { type: 'invalid_request', code: 'plugin_refused', message: 'x'.repeat(600) },
+      },
+      { failureCode: 'plugin_refused', failureReason: 'x'.repeat(500), retryable: undefined },
+    ],
+    [
+      'a failed check of a plugin as retryable, without its message',
+      {
+        status: 'failed',
+        reason: 'plugin_check_failed',
+        error: { type: 'invalid_request', code: 'plugin_check_failed', message: 'Not checked.' },
+      },
+      { failureCode: 'plugin_check_failed', failureReason: undefined, retryable: true },
     ],
     [
       'the tools an answer did without',

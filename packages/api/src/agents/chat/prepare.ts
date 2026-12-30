@@ -166,6 +166,7 @@ export interface ChatRunDeps
     getSkillByName: ResolveModelSpecSkillIdsParams['getSkillByName'];
     canCreate: () => Promise<boolean>;
     findAccessible: SkillAccessDeps<SkillIds[number]>['findAccessibleResources'];
+    findPlugins: SkillAccessDeps<SkillIds[number]>['findPluginSkillIds'];
     /** Uploads the files of skills the history used, once per code environment of the run. */
     prime: (
       input: Pick<
@@ -174,6 +175,7 @@ export interface ChatRunDeps
         | 'payload'
         | 'skillNames'
         | 'resolvedSkills'
+        | 'agentId'
         | 'accessibleSkillIds'
         | 'skillAuthoringAvailable'
         | 'executionProfiles'
@@ -487,7 +489,7 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
       skillsToggle,
       conversationId,
       agentChain: true,
-      backgroundTools: true,
+      backgroundEndsWithRun: false,
       user: { id: user.id, role: user.role },
     },
     {
@@ -498,6 +500,7 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
         getUserById: db.getUserById,
         canCreateSkill: skills.canCreate,
         findAccessibleResources: skills.findAccessible,
+        findPluginSkillIds: skills.findPlugins,
         withDeploymentSkillIds: mergeDeploymentSkillIds,
       },
       loadTools,
@@ -641,9 +644,8 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
     },
   });
 
-  /** History priming uses the user's full ACL-accessible skill set (not
-   *  per-agent scoped) because prior turns may reference skills no longer
-   *  in any active agent's scope; the ACL check is the security gate. Each
+  /** History priming applies the run grant to the user's skills. Earlier turns
+   *  can reference skills outside the current agent's selection. Each
    *  selected Code API deployment receives its own upload, and only session
    *  partitions routed to that deployment receive those storage pointers. */
   const executionProfiles = collectCodeExecutionProfileRoutes(agents, {
@@ -660,6 +662,7 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
           skillNames,
           resolvedSkills: turnSkills.resolvedSkills,
           signal,
+          agentId: primaryConfig.id,
           accessibleSkillIds,
           skillAuthoringAvailable: primaryConfig.skillAuthoringAvailable,
           executionProfiles,

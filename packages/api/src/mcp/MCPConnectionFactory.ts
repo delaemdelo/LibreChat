@@ -21,6 +21,7 @@ import type {
   UpstreamTokenProviderResolver,
 } from '~/mcp/oauth/obo';
 import type { RunServerQuestion, RunServers, RunTokenQuestion } from '~/agents/host/context';
+import type { Redactor } from '~/agents/credentials/redact';
 import type { AuthIdentityContext } from '~/utils/identity';
 import type { FlowStateManager } from '~/flow/manager';
 import type { FlowState } from '~/flow/types';
@@ -67,9 +68,17 @@ import {
   createScheduledMCPBearerHeaderResolver,
   isScheduledMCPBearer,
 } from '~/schedules/bearer';
-import { PENDING_STALE_MS, FlowStateNotFoundError, normalizeExpiresAt } from '~/flow/manager';
+import {
+  PENDING_STALE_MS,
+  FlowStateNotFoundError,
+  normalizeExpiresAt,
+  isFlowCancelled,
+} from '~/flow/manager';
 import { createLazyOboUpstreamTokenProvider, awaitOboOperation } from '~/mcp/oauth/obo';
-import { isStdioOptions, readProgramValues } from './program';
+import { isPersonal, isStdioOptions, readProgramValues } from './program';
+import { getServerSecrets } from '~/agents/credentials/server';
+import { IssuerError, getIssuerPolicy } from './oauth/issuer';
+import { createRedactor } from '~/agents/credentials/redact';
 import { refuseUnattendedOAuth } from './oauth/unattended';
 import { invokeOAuthStart } from './oauth/publication';
 import { getRunSecrets } from '~/agents/host/context';
@@ -132,6 +141,7 @@ export class MCPConnectionFactory {
   protected readonly cycles: t.BasicConnectionOptions['cycles'];
   protected readonly listingRefusals: t.BasicConnectionOptions['listingRefusals'];
   protected readonly operationLimits: t.BasicConnectionOptions['operationLimits'];
+  private readonly redact?: Redactor;
 
   // OAuth-related properties (only set when useOAuth is true)
   protected readonly userId?: string;
@@ -157,6 +167,8 @@ export class MCPConnectionFactory {
   protected readonly oboIdentityContext?: AuthIdentityContext;
   /** Why the OBO re-exchange failed, when that is more actionable than the server's 401. */
   private oboRefreshError?: Error;
+  /** Why no sign-in was offered. Reported in place of the 401 of the server. */
+  private issuerError?: IssuerError;
   /** Set for a run that was handed over: only the web process opens a stored sign-in. */
   private readonly remote?: Pick<RunServers, 'tokens' | 'reject' | 'signIn'>;
   private readonly requestBody?: RequestBody;
@@ -501,6 +513,7 @@ export class MCPConnectionFactory {
         ...(this.capabilityProfile && { capabilityProfile: this.capabilityProfile }),
         ...(this.operationLimits && { operationLimits: this.operationLimits }),
         ...(this.startProgram && { startProgram: this.startProgram }),
+        ...(this.redact && { redact: this.redact }),
         ...(this.directBearerRecoveryEnabled && { directBearerRecoveryEnabled: true }),
       });
 
@@ -706,6 +719,7 @@ export class MCPConnectionFactory {
       ...(this.capabilityProfile && { capabilityProfile: this.capabilityProfile }),
       ...(this.operationLimits && { operationLimits: this.operationLimits }),
       ...(this.startProgram && { startProgram: this.startProgram }),
+      ...(this.redact && { redact: this.redact }),
     });
 
     unauthConnection.on('oauthRequired', (event?: OAuthRequiredEvent) => {
@@ -770,7 +784,9 @@ export class MCPConnectionFactory {
       body: context?.requestBody,
       customUserVars: context?.customUserVars,
     });
-    return (server) => programs({ serverName, user, server, values });
+    const { env } = filled;
+    const personal = isPersonal(declared);
+    return (server) => programs({ serverName, user, server, env, personal, values });
   }
 
   protected constructor(
@@ -807,6 +823,12 @@ export class MCPConnectionFactory {
     this.cycles = basic.cycles;
     this.listingRefusals = basic.listingRefusals;
     this.operationLimits = basic.operationLimits;
+    const definition = this.serverDefinition as t.ParsedServerConfig;
+    const secrets =
+      definition.agentKey && options?.customUserVars
+        ? getServerSecrets(definition, options.customUserVars)
+        : [];
+    this.redact = secrets.length > 0 ? createRedactor(secrets) : undefined;
     this.connectionTimeout = options?.connectionTimeout;
     this.deadlineMs = options?.deadlineMs;
     this.refusalMaxAgeMs = options?.refusalMaxAgeMs;
@@ -965,6 +987,7 @@ export class MCPConnectionFactory {
       ...(this.capabilityProfile && { capabilityProfile: this.capabilityProfile }),
       ...(this.operationLimits && { operationLimits: this.operationLimits }),
       ...(this.startProgram && { startProgram: this.startProgram }),
+      ...(this.redact && { redact: this.redact }),
       ...(this.directBearerRecoveryEnabled && {
         directBearerRecoveryEnabled: true,
       }),
@@ -1012,6 +1035,9 @@ export class MCPConnectionFactory {
       }
       /** A stopped caller ends with its own reason, so that others who joined it go on alone. */
       this.signal?.throwIfAborted();
+      if (this.issuerError) {
+        throw this.issuerError;
+      }
       throw error;
     }
   }
@@ -1865,6 +1891,26 @@ export class MCPConnectionFactory {
     return null;
   }
 
+  /** Retry a rejected supplemental scope only on the next sign-in the user starts. */
+  private offlineAccessRefused(flow: FlowState | null | undefined): boolean {
+    if (!flow || flow.status === 'COMPLETED') {
+      return false;
+    }
+    const meta = flow.metadata as MCPOAuthFlowMetadata;
+    // An interrupted retry retains the refusal. If even the resource scopes were
+    // rejected, the error no longer singles out the supplemental scope.
+    const refused =
+      flow.status === 'FAILED' && flow.error === 'invalid_scope'
+        ? meta.addedOfflineAccess === true
+        : meta.clientInfo?.offlineAccess === false;
+    return (
+      refused &&
+      meta.tenantId === this.tenantId &&
+      meta.serverGeneration ===
+        getMCPServerGeneration(this.serverDefinition as t.ParsedServerConfig)
+    );
+  }
+
   private isCurrentTenantOAuthFlow(meta: MCPOAuthFlowMetadata | undefined): boolean {
     const flowTenantId = meta?.tenantId;
     if (!this.tenantId) {
@@ -2051,6 +2097,7 @@ export class MCPConnectionFactory {
     if (
       this.signal?.aborted ||
       flow?.status !== 'PENDING' ||
+      isFlowCancelled(flow) ||
       metadata?.authorizationUrl !== authorizationUrl ||
       !Number.isFinite(expiresAt) ||
       expiresAt == null
@@ -2205,7 +2252,11 @@ export class MCPConnectionFactory {
         const pendingAge = existingFlow.createdAt ? Date.now() - existingFlow.createdAt : Infinity;
         const flowMeta = existingFlow.metadata as MCPOAuthFlowMetadata | undefined;
 
-        if (pendingAge < PENDING_STALE_MS && this.isReplayablePendingOAuthFlow(flowMeta)) {
+        if (
+          pendingAge < PENDING_STALE_MS &&
+          !isFlowCancelled(existingFlow) &&
+          this.isReplayablePendingOAuthFlow(flowMeta)
+        ) {
           logger.debug(
             `${this.logPrefix} Recent PENDING OAuth flow exists (${Math.round(pendingAge / 1000)}s old), skipping new initiation`,
           );
@@ -2237,11 +2288,15 @@ export class MCPConnectionFactory {
         }
 
         logger.debug(
-          `${this.logPrefix} Found stale PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
+          `${this.logPrefix} Found stale or cancelled PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
         );
       }
 
       this.assertAttended();
+      /** This connect supersedes a cancelled attempt, so its callback is refused from here on. */
+      if (existingFlow && isFlowCancelled(existingFlow)) {
+        await this.flowManager!.endCancelledFlow(flowId, 'mcp_oauth', existingFlow);
+      }
       const {
         authorizationUrl,
         flowId: newFlowId,
@@ -2259,6 +2314,8 @@ export class MCPConnectionFactory {
           this.allowedAddresses,
           this.tenantId,
           getServerProxy(this.serverConfig),
+          this.offlineAccessRefused(existingFlow),
+          getIssuerPolicy(this.serverConfig),
         ),
       );
 
@@ -2292,6 +2349,7 @@ export class MCPConnectionFactory {
           const metadata = current?.metadata as MCPOAuthFlowMetadata | undefined;
           if (
             current?.status === 'PENDING' &&
+            !isFlowCancelled(current) &&
             metadata?.authorizationUrl &&
             this.isReplayablePendingOAuthFlow(metadata)
           ) {
@@ -2318,8 +2376,9 @@ export class MCPConnectionFactory {
       }
 
       return new MCPOAuthDeferredError('OAuth flow initiated - return early');
-    } catch {
+    } catch (error) {
       logger.error(`${this.logPrefix} Failed to initiate OAuth flow`);
+      if (error instanceof IssuerError) this.issuerError = error;
       return new Error('OAuth initiation failed');
     }
   }
@@ -2794,7 +2853,11 @@ export class MCPConnectionFactory {
             ? Date.now() - existingFlow.createdAt
             : Infinity;
 
-          if (pendingAge < PENDING_STALE_MS && this.isReplayablePendingOAuthFlow(flowMeta)) {
+          if (
+            pendingAge < PENDING_STALE_MS &&
+            !isFlowCancelled(existingFlow) &&
+            this.isReplayablePendingOAuthFlow(flowMeta)
+          ) {
             logger.debug(
               `${this.logPrefix} Found recent PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), joining instead of creating new one`,
             );
@@ -2842,7 +2905,7 @@ export class MCPConnectionFactory {
           }
 
           logger.debug(
-            `${this.logPrefix} Found stale PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
+            `${this.logPrefix} Found stale or cancelled PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
           );
         }
 
@@ -2877,6 +2940,9 @@ export class MCPConnectionFactory {
       }
 
       this.assertAttended();
+      if (existingFlow && isFlowCancelled(existingFlow)) {
+        await this.flowManager.endCancelledFlow(flowId, 'mcp_oauth', existingFlow);
+      }
       logger.debug(`${this.logPrefix} Initiating new OAuth flow`);
       const {
         authorizationUrl,
@@ -2894,6 +2960,8 @@ export class MCPConnectionFactory {
           this.allowedAddresses,
           this.tenantId,
           getServerProxy(this.serverConfig),
+          this.offlineAccessRefused(existingFlow),
+          getIssuerPolicy(this.serverConfig),
         ),
       );
 
@@ -2961,6 +3029,7 @@ export class MCPConnectionFactory {
       };
     } catch (error) {
       logger.error(`${this.logPrefix} Failed to complete OAuth flow`);
+      if (error instanceof IssuerError) this.issuerError = error;
       return { tokens: null, reusedStoredClient, reusedClientCredentialSetId, error };
     }
   }

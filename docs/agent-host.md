@@ -9,14 +9,14 @@ This page is about Docker Compose. For Kubernetes see "Agent runs in their own p
 
 ## What each process holds
 
-|                | Web process (`api`)  | Run process (`agent-host`)                               |
-| -------------- | -------------------- | -------------------------------------------------------- |
-| Variables      | `.env`               | `.env.agent-host`, and the addresses in the Compose file |
-| MongoDB login  | `librechat`          | `agent-host`                                             |
-| Login secrets  | yes                  | none                                                     |
-| Shared secrets | yes                  | yes                                                      |
-| Networks       | default and `agents` | `agents`                                                 |
-| Published port | yes                  | none                                                     |
+|                | Web process (`api`)                | Run process (`agent-host`)                               |
+| -------------- | ---------------------------------- | -------------------------------------------------------- |
+| Variables      | `.env`                             | `.env.agent-host`, and the addresses in the Compose file |
+| MongoDB login  | `librechat`                        | `agent-host`                                             |
+| Login secrets  | yes                                | none                                                     |
+| Shared secrets | yes                                | yes                                                      |
+| Networks       | default, `agents` and `extraction` | `agents` and `extraction`                                |
+| Published port | yes                                | none                                                     |
 
 The login secrets are `JWT_SECRET`, `JWT_REFRESH_SECRET` and the client secrets of the identity
 providers. The run process does not start when it finds one of them, `RAG_JWT_SECRET`, the private
@@ -31,6 +31,10 @@ With `redact` in `filters.messages.pii` every person has a key of their own for 
 their messages. It is stored encrypted with `CREDS_KEY`, where the database login of the run process
 cannot read it. The run process gets the key of one person only with a message of theirs in which
 something was replaced.
+
+For reasoning, files and queued requests that the Responses API keeps, and for the approval of a
+paused schedule, the run process can ask for a key that the web process derives from that one. It
+gets it for the person of the run only, and it opens no message.
 
 If people connect their own computers for code execution, the variable that `pairing.tokenEnv` names
 in `librechat.yaml`, such as `CODE_BRIDGE_ADMIN_TOKEN`, is for the web process alone as well. The run
@@ -103,6 +107,9 @@ docker compose -f docker-compose.yml -f docker-compose.agent-host.yml restart ap
 
 ## MCP servers of type `stdio`
 
+With `MCP_PROGRAMS=1` they run in the [program service](mcp-programs.md) for both processes, and this
+section does not apply.
+
 The run process starts the programs of these servers, also for tool lists and MCP Apps. The web
 process starts none and reaches them through the run process.
 
@@ -112,6 +119,17 @@ process starts none and reaches them through the run process.
   in `.env.agent-host`. It cannot name one that the run process does not start with, such as
   `JWT_SECRET`.
 - The folder of `DEPLOYMENT_PLUGINS_DIR`, if you use one, has to be mounted into both.
+  A plugin that reads messages and is missing in `agent-host` counts as a failed check there.
+- `DEPLOYMENT_PLUGIN_HOOKS` has to have the same value in `.env` and in `.env.agent-host`. Agents
+  run in `agent-host`, so without it there the hooks of plugins check no tool call.
+- With every run the run process compares its plugins, their hooks and `agentPlugins.onGuardFailure`
+  with those of the web process, and writes an error to its log when they differ. The programs
+  behind the hooks are not compared. With `agentPlugins.requireGuards: true` in either process such
+  runs are not started. A direct API call gets a 503 at once. A new chat message is sent again for a
+  short while. Scheduled, event, queued and background work is tried again for as long as
+  `startWithinMinutes` allows.
+- `agentPlugins.requireGuards` finds a setup that is wrong or outdated. An `agent-host` of a release
+  that does not know the setting compares nothing, so update it before you rely on the setting.
 - If you limit the memory of `agent-host`, count these programs, of all users.
 - When the run process restarts, its programs end, and the web process connects to them again.
 
@@ -209,11 +227,33 @@ Some releases change what the web process sends with a run. While only one of th
 updated, the run process then refuses runs before anything starts. A chat message waits in the
 browser and is sent again by itself for up to two minutes. API requests get a 503 with `Retry-After`.
 
+### Runs that wait
+
+Scheduled runs, runs of events, messages queued in a chat and background responses wait while it is
+certain that they have not started: no connection to the run process could be made, it was not ready
+yet, or it runs another release. They are tried again, after a few seconds at first and once or twice
+a minute later, and start when a run process takes them. Meanwhile the chat and the run history show
+"Waiting", and a queued message or a background response can be cancelled.
+
+- `startWithinMinutes` (60, at most 720) in `endpoints.agents.host` is how long they wait. After that
+  a scheduled run or an event counts as missed, "Not started in time", and a background response ends
+  as failed with the code `not_started_in_time`. An earlier latest start of a schedule or of
+  events applies as well. With 0 nothing waits, and a run is given up after a few seconds.
+- A run whose connection broke after it was sent may have started. It does not wait in this way.
+- If the web process was stopped too, a run whose time ended more than five minutes ago is given up
+  when it is back, and does not start late.
+- While it waits, a scheduled run keeps its place among the runs that may go at the same time.
+
+**When you update from a release without this setting,** queued runs wait for up to 60 minutes instead
+of being given up after a few seconds. A web process of the older release goes on giving up early
+until it is updated too.
+
 ## Health and metrics
 
 `/livez` answers as soon as the run process listens. `/readyz` also needs Redis, the indexes that the
 web process builds and a view `run_users` that leaves out all that this release leaves out. It
 returns 503 during shutdown. While an index, the view or a right is missing, the log of the run
 process names it. If it stays that way, restart the web process: it builds them only when it starts
-with `host` in `librechat.yaml`. `/metrics` needs `METRICS_SECRET` in `.env.agent-host` and a scraper on the
-`agents` network that sends it as a bearer token.
+with `host` in `librechat.yaml`. With `server.readiness.checks.database: true` in `librechat.yaml`,
+`/readyz` also returns 503 while the database does not answer. `/metrics` needs `METRICS_SECRET` in
+`.env.agent-host` and a scraper on the `agents` network that sends it as a bearer token.

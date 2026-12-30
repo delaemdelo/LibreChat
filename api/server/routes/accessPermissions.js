@@ -21,7 +21,6 @@ const {
 } = require('~/server/middleware/checkSharePublicAccess');
 const {
   requireJwtAuth,
-  checkBan,
   uaParser,
   canAccessResource,
   configMiddleware,
@@ -30,13 +29,12 @@ const { checkPeoplePickerAccess } = require('~/server/middleware/checkPeoplePick
 const projectSharing = require('~/server/services/Projects/sharing');
 const slackSharing = require('~/server/services/SlackBotSharing');
 const db = require('~/models');
-const { findMCPServerByObjectId, getSkillById, getArtifactByObjectId } = db;
+const { findMCPServerByObjectId, getSkillById, getArtifactByObjectId, getPlugin } = db;
 
 const router = express.Router();
 
 // Apply common middleware
 router.use(requireJwtAuth);
-router.use(checkBan);
 router.use(uaParser);
 /** Every route that names the Slack bot type is for Slack administrators, reading too. */
 router.param('resourceType', slackSharing.gate);
@@ -70,6 +68,7 @@ const dispatchResourceAccess = createResourcePermissionAccess({
     [ResourceType.MCPSERVER]: findMCPServerByObjectId,
     [ResourceType.SKILL]: getSkillById,
     [ResourceType.ARTIFACT]: getArtifactByObjectId,
+    [ResourceType.PLUGIN]: async (id) => (await getPlugin(id))?.pluginId,
   },
   guards: { [ResourceType.PROJECT]: projectSharing.guard },
 });

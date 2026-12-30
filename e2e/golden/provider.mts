@@ -14,8 +14,26 @@ export const MOVED = '/moved';
 
 export interface ToolUse {
   name: string;
-  args: Record<string, unknown>;
+  /** What is only known once the model reads it, such as the id of a task, comes from its messages. */
+  args: Record<string, unknown> | ((messages: unknown[]) => Record<string, unknown>);
+  /** For a provider that uses an id again in a later answer. */
+  id?: string;
 }
+
+/** The ids of the tasks that the model has read of, in their order. */
+const tasks = (messages: unknown[]) => [
+  ...new Set(
+    [...JSON.stringify(messages).matchAll(/background_task_id\\*":\\*"([\w-]+)/g)].map(
+      ([, id]) => id,
+    ),
+  ),
+];
+
+/** The model checks on the task that it started as this one of its run. */
+export const check = (index: number, extra: Record<string, unknown> = {}): ToolUse => ({
+  name: 'check_background_task',
+  args: (messages) => ({ background_task_id: tasks(messages)[index] ?? 'none', ...extra }),
+});
 
 /** What the provider does with one request. */
 export interface Turn {
@@ -121,6 +139,13 @@ export class Provider {
   }
 
   private async answer(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    /* Both come from `boot.cjs`: a browser has joined a run, and a run asks whether one has. */
+    if (req.method === 'GET' && (req.url === '/v1/joined' || req.url === '/v1/followed')) {
+      if (req.url === '/v1/joined') this.followed?.open();
+      await this.followed?.opened;
+      res.writeHead(204).end();
+      return;
+    }
     this.bearers.push(req.headers.authorization);
     if (req.method === 'GET' && req.url === `${STOCK}?item=tea`) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -184,9 +209,14 @@ export class Provider {
     };
     const calls = (turn.tools ?? []).map((tool, index) => ({
       index,
-      id: `call_golden_${serial}_${index + 1}`,
+      id: tool.id ?? `call_golden_${serial}_${index + 1}`,
       type: 'function',
-      function: { name: tool.name, arguments: JSON.stringify(tool.args) },
+      function: {
+        name: tool.name,
+        arguments: JSON.stringify(
+          typeof tool.args === 'function' ? tool.args(attempt.messages) : tool.args,
+        ),
+      },
     }));
     const finish = turn.finish ?? (calls.length > 0 ? 'tool_calls' : 'stop');
 

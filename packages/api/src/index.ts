@@ -42,6 +42,8 @@ export { limitExchanges } from './mcp/oauth/exchange';
 export * from './mcp/auth';
 export * from './mcp/zod';
 export * from './mcp/errors';
+export * from './mcp/questions';
+export * from './mcp/standing';
 export * from './mcp/audit';
 export * from './mcp/loading';
 export * from './mcp/openid';
@@ -72,6 +74,7 @@ export * from './mcp/readiness';
 export * from './mcp/saved';
 export * from './mcp/connect';
 export * from './mcp/publish';
+export { placePrograms } from './mcp/programs/settings';
 export * from './mcp/icons';
 /* Utilities */
 export * from './mcp/utils';
@@ -148,6 +151,7 @@ export * from './plugins';
 export * from './endpoints';
 /* Files */
 export * from './files';
+export { deliverImages } from './files/delivery';
 /* Images */
 export * from './images';
 /* Storage */

@@ -1,6 +1,6 @@
-import type { TResponseUsage, ToolCause, ToolRating } from 'librechat-data-provider';
+import type { Agents, ToolCause, ToolRating, TResponseUsage } from 'librechat-data-provider';
 import type { IAgentEventActorContextMeta } from '@librechat/data-schemas';
-import type { ResponseReasoningReceipt, RunSummary, Response } from './types';
+import type { ResponseReasoningReceipt, ForwardedCall, RunSummary, Response } from './types';
 import type { GoogleThoughtSignatures } from '~/endpoints/google/signatures';
 import type { SubagentBuffer } from '../aggregation';
 import type { UsageRecord } from '../meter';
@@ -12,6 +12,9 @@ import {
   responseToolRound,
   responseSignatures,
   responseContextMeta,
+  responseForwards,
+  responseInputs,
+  responseCacheReset,
   responseUsageRecord,
   responsePrivateReasoning,
 } from './types';
@@ -26,9 +29,12 @@ export interface ResponseTurnProjectionState {
   subagents?: Array<[callId: string, buffer: SubagentBuffer]>;
   causes?: Array<[callId: string, cause: ToolCause]>;
   ratings?: Array<[callId: string, rating: ToolRating]>;
+  forwards?: Array<[callId: string, call: ForwardedCall]>;
+  inputs?: Array<[callId: string, inputs: Agents.ToolInputRecord[]]>;
   contextMeta?: IAgentEventActorContextMeta;
   signatures?: GoogleThoughtSignatures;
   usage?: UsageRecord;
+  cacheReset?: string[];
 }
 const maxRounds = 4096;
 const maxIdLength = 512;
@@ -62,17 +68,23 @@ export function captureResponseProjectionState(
   const subagents = captureSubagents(response);
   const causes = [...(response[responseCauses] ?? [])];
   const ratings = [...(response[responseRatings] ?? [])];
+  const forwards = [...(response[responseForwards] ?? [])];
+  const inputs = [...(response[responseInputs] ?? [])];
   const contextMeta = response[responseContextMeta];
   const signatures = response[responseSignatures];
   const usage = response[responseUsageRecord];
+  const cacheReset = response[responseCacheReset];
   const kept = {
     ...(summary && { summary }),
     ...(subagents?.length && { subagents }),
     ...(causes.length && { causes }),
     ...(ratings.length && { ratings }),
+    ...(forwards.length && { forwards }),
+    ...(inputs.length && { inputs }),
     ...(contextMeta && { contextMeta }),
     ...(signatures && fitsSignatures(signatures) && { signatures }),
     ...(usage && { usage }),
+    ...(cacheReset && { cacheReset }),
   };
   const rounds: NonNullable<ResponseTurnProjectionState['rounds']> = [];
   let roundChars = 0;
@@ -113,8 +125,11 @@ export function readResponseProjectionState(
     subagents = [],
     causes = [],
     ratings = [],
+    forwards = [],
+    inputs = [],
     signatures,
     usage,
+    cacheReset,
   } = state;
   const contextMeta = normalizeContextMeta(state.contextMeta);
   if (
@@ -126,8 +141,13 @@ export function readResponseProjectionState(
     (summary !== undefined && !Array.isArray(summary?.part?.content)) ||
     !Array.isArray(causes) ||
     !Array.isArray(ratings) ||
+    !Array.isArray(forwards) ||
+    forwards.some((entry) => !entry?.[0] || typeof entry[1]?.dispatched?.name !== 'string') ||
+    !Array.isArray(inputs) ||
+    inputs.some((entry) => !entry?.[0] || !Array.isArray(entry[1])) ||
     (signatures !== undefined && (signatures === null || typeof signatures !== 'object')) ||
     (usage !== undefined && (usage === null || typeof usage !== 'object')) ||
+    (cacheReset !== undefined && !Array.isArray(cacheReset)) ||
     !Array.isArray(subagents) ||
     subagents.some((entry) => !entry?.[0] || !Array.isArray(entry[1]?.contentParts))
   )
@@ -177,9 +197,12 @@ export function readResponseProjectionState(
   if (subagents.length) response[responseSubagents] = new Map(subagents);
   if (causes.length) response[responseCauses] = new Map(causes);
   if (ratings.length) response[responseRatings] = new Map(ratings);
+  if (forwards.length) response[responseForwards] = new Map(forwards);
+  if (inputs.length) response[responseInputs] = new Map(inputs);
   if (contextMeta) response[responseContextMeta] = contextMeta;
   if (signatures) response[responseSignatures] = signatures;
   if (usage) response[responseUsageRecord] = usage;
+  if (cacheReset) response[responseCacheReset] = cacheReset;
   return reasoning;
 }
 
@@ -251,6 +274,14 @@ export function composeResponseCalls(
     ...(current[responseRatings] ?? []),
   ]);
   if (ratings.size) result[responseRatings] = ratings;
+  const forwards = new Map([
+    ...(previous[responseForwards] ?? []),
+    ...(current[responseForwards] ?? []),
+  ]);
+  if (forwards.size) result[responseForwards] = forwards;
+  /** Only the part after a pause knows its answer, and it starts from the ones before. */
+  const inputs = current[responseInputs] ?? previous[responseInputs];
+  if (inputs?.size) result[responseInputs] = inputs;
   const before = previous[responseSignatures];
   const after = current[responseSignatures];
   if (before || after)

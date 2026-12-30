@@ -73,6 +73,7 @@ function setup({ strict = false }: { strict?: boolean } = {}) {
     },
     tools: {
       createArtifactToolEnd: () => jest.fn(async () => undefined),
+      keptCalls: undefined,
       loadForExecution: jest.fn(async () => ({ loadedTools: [] })),
       enrichLoaded: ({ result }) => result,
       getActionObserver: () => undefined,
@@ -109,6 +110,7 @@ function setup({ strict = false }: { strict?: boolean } = {}) {
       listAlwaysApplySkills: undefined,
       getSkillByName: undefined,
       canCreate: jest.fn(note('skill create', false)),
+      findPlugins: jest.fn(async () => []),
       findAccessible: jest.fn(async ({ requiredPermissions }) => {
         calls.push(requiredPermissions === PermissionBits.VIEW ? 'skills view' : 'skills edit');
         return [];
@@ -144,6 +146,7 @@ const toolLoad = {
   model: 'gpt-test',
   tools: ['web_search'],
   tool_options: undefined,
+  secret_tools: undefined,
   tool_resources: undefined,
   codeExecutionContext: makeConfig(makeAgent(PRIMARY_ID)).codeExecutionContext,
 };
@@ -440,6 +443,8 @@ describe('skills a chat turn loads itself', () => {
           typeof primeInvokedSkillsForProfiles
         >[0]['req'],
         uploadRegistry: createCodeApiUploadRegistry(),
+        /* The use check has its own table. */
+        checkSkillUse: () => ({ user: async () => null, accept: async () => true }),
         getSkillByName: lookup,
         listSkillFiles: db.listSkillFiles,
         getStrategyFunctions: () => ({

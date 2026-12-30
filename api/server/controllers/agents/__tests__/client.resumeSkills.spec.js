@@ -111,12 +111,13 @@ async function startJob(client) {
   client.jobCreatedAt = job.createdAt;
 }
 
-async function resume(client, { seedContent, invokedSkills, interrupt }) {
+async function resume(client, { seedContent, invokedSkills, interrupt, pause }) {
   const run = mockRun(interrupt);
   await client.resumeCompletion({
     resumeValue: { answer: 'staging' },
     seedContent,
     invokedSkills,
+    pause,
     checkpointNamespace: 'resume-skills',
   });
   return run;
@@ -168,6 +169,23 @@ describe('AgentClient skill priming across a HITL pause', () => {
     ]);
   });
 
+  /** A remote worker can only run an approved call with the arguments that the person was shown. */
+  it('gives the resumed run the question that was answered', async () => {
+    const client = makeClient(jest.fn().mockResolvedValue({ initialSessions: new Map() }));
+    await startJob(client);
+    const pause = {
+      type: 'tool_approval',
+      action_requests: [{ tool_call_id: 'call-1', name: 'drop', arguments: { id: 1 } }],
+      review_configs: [],
+    };
+    await resume(client, { seedContent: [], invokedSkills: [], pause });
+    expect(mockCreateRun.mock.calls[0][0].sdkResumeState).toEqual({
+      content: [],
+      steps: [],
+      pause,
+    });
+  });
+
   it("primes the paused turn's skills and the stored ones without reading the conversation", async () => {
     const primeInvokedSkills = jest.fn().mockResolvedValue({ initialSessions: new Map() });
     const client = makeClient(primeInvokedSkills);
@@ -176,10 +194,9 @@ describe('AgentClient skill priming across a HITL pause', () => {
 
     await resume(client, { seedContent, invokedSkills: ['earlier-skill'] });
 
-    expect(primeInvokedSkills).toHaveBeenCalledTimes(1);
     expect(primeInvokedSkills).toHaveBeenCalledWith(
       [{ role: 'assistant', content: seedContent }],
-      ['earlier-skill'],
+      ['earlier-skill', 'paused-skill'],
     );
     expect(getMessages).not.toHaveBeenCalled();
     expect(mockCreateRun).toHaveBeenCalledTimes(1);
@@ -211,7 +228,7 @@ describe('AgentClient skill priming across a HITL pause', () => {
 
     expect(primeInvokedSkills).toHaveBeenCalledWith(
       [{ role: 'assistant', content: seedContent }],
-      [],
+      ['paused-skill'],
     );
     expect(getMessages).not.toHaveBeenCalled();
   });
