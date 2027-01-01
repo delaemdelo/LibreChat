@@ -73,7 +73,7 @@ services:
     user: "${UID}:${GID}"
     volumes:
       - ./data-node:/data/db
-    command: mongod --noauth
+    command: mongod --noauth --wiredTigerCacheSizeGB 2
   meilisearch:
     container_name: chat-meilisearch
     image: docker.io/getmeili/meilisearch:v1.35.1
