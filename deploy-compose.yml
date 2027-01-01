@@ -118,6 +118,9 @@ services:
     environment:
       - DB_HOST=vectordb
       - RAG_PORT=${RAG_PORT:-8000}
+      - RAG_OPENAI_BASEURL=${RAG_OPENAI_BASEURL:-}
+      - RAG_OPENAI_API_KEY=${RAG_OPENAI_API_KEY:-}
+      - EMBEDDINGS_MODEL=${EMBEDDINGS_MODEL:-}
       # Settings of LibreChat that this service does not read. `scripts/rag.test.mjs` checks the list.
       - ADMIN_PANEL_SESSION_SECRET=
       - AGENT_HOST_TOKEN=
